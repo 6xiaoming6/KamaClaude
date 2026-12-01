@@ -37,12 +37,12 @@ uv run kama --version
 
 ## Architecture
 
-This is a **dual-process** local AI agent system. `kama-core` is a persistent daemon; `kama` and `kama-tui` are clients that connect to it over a Unix domain socket.
+This is a **dual-process** local AI agent system. The `kama` and `kama-tui` clients connect to the persistent `kama-core` daemon over WebSocket.
 
 ```
 kama-core (daemon)
-  └─ listens on 127.0.0.1:7437 (TCP)
-       ↑ JSON-RPC 2.0 NDJSON
+  └─ listens on ws://127.0.0.1:7437/
+       ↑ JSON-RPC 2.0 and events
 kama (CLI)   kama-tui (TUI, S2+)
 ```
 
@@ -60,7 +60,7 @@ All IPC messages are typed pydantic v2 models with a **discriminated union on th
 
 ### Transport layer (`src/kama_claude/core/transport/`)
 
-- `socket_server.py` — TCP server (`asyncio.start_server`); reads NDJSON lines, dispatches to registered `CommandHandler`s, handles JSON-RPC error cases. On `start()`, probes `host:port` first — errors if another daemon is already listening. Handlers registered via `server.register("method.name", handler_fn)`.
+- `socket_server.py` uses the `websockets` asyncio API. It reads one JSON object per WebSocket text message and dispatches it to the handler registered via `server.register("method.name", handler_fn)`. Startup binds `host:port` directly and reports an occupied port.
 
 ### Config (`src/kama_claude/core/config.py`)
 
@@ -76,15 +76,15 @@ Relevant env vars: `KAMA_CONFIG`, `KAMA_HOST`, `KAMA_PORT`, `KAMA_LOG_LEVEL`, `K
 
 ### Testing
 
-Integration tests in `tests/conftest.py` spawn a real daemon subprocess using a random free port (via `free_port` fixture). The fixture finds a free port, releases it, passes it to the daemon via `KAMA_PORT`, then polls `asyncio.open_connection` until the daemon is ready.
+Integration tests in `tests/conftest.py` spawn a real daemon subprocess using a random free port (via the `free_port` fixture). The fixture passes the port via `KAMA_PORT` and waits for a valid `core.ping` response over WebSocket.
 
 ### Code style
 
 All functions must have a **single-line Chinese comment** immediately above the `def` line explaining what the function does. Example:
 
 ```python
-# 发送 JSON-RPC 响应并刷新写缓冲区
-async def _send(self, writer: asyncio.StreamWriter, msg: BaseModel) -> None:
+# 将 JSON-RPC 响应交给该 WebSocket 连接的发送队列。
+async def _send(self, connection: ServerConnection, msg: BaseModel) -> None:
     ...
 ```
 

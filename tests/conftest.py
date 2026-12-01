@@ -11,6 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from kama_claude.cli.commands.core import _ping_check
+from kama_claude.core.config import KamaConfig
+
 
 @pytest.fixture(autouse=True)
 # 每项测试绑定独立用户目录，记忆和子进程测试都不能读写真实用户数据。
@@ -70,16 +73,16 @@ async def _wait_for_daemon(
     proc: subprocess.Popen[bytes], port: int, stderr_path: Path, timeout_s: float = 15.0,
 ) -> None:
     deadline = time.monotonic() + timeout_s
+    config = KamaConfig(host="127.0.0.1", port=port)
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             pytest.fail("Daemon exited before listening: " + _daemon_diagnostics(proc, stderr_path))
         await asyncio.sleep(0.05)
         try:
-            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            writer.close()
-            await writer.wait_closed()
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                await _ping_check(config)
             return
-        except (ConnectionRefusedError, OSError):
+        except (OSError, TimeoutError):
             pass
     pytest.fail(f"Daemon did not start within {timeout_s:g} seconds: "
                 + _daemon_diagnostics(proc, stderr_path))

@@ -25,7 +25,7 @@ def make_loop(
     tools = ToolBatchExecutor(
         context, registry, bus, budget, permission_manager=permission_manager,
         session_id=session_id, persistence=persistence,
-        output_preparer=ToolOutputPreparer(config, run_path),
+        output_preparer=ToolOutputPreparer(run_path),
     )
     context_manager = ContextManager(
         context, bus, config, estimator, compactor=compactor, provider=provider,

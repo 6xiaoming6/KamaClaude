@@ -6,12 +6,26 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
+
 from kama_claude.core.bus.envelope import MESSAGE_TOO_LARGE, JsonRpcRequest
-from kama_claude.core.transport.framing import MAX_LINE_BYTES, FrameTooLargeError, encode_frame
+from kama_claude.core.transport.framing import (
+    MAX_MESSAGE_BYTES,
+    MessageTooLargeError,
+    encode_message,
+)
 
 type EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
-_MAX_LINE_BYTES = MAX_LINE_BYTES
+_MAX_MESSAGE_BYTES = MAX_MESSAGE_BYTES
+
+
+# 库拒绝超限消息时用关闭码通知，接收方可能还拿不到 JSON-RPC ID。
+def _connection_error(exc: ConnectionClosed) -> ConnectionError:
+    if any(close is not None and close.code == 1009 for close in (exc.sent, exc.rcvd)):
+        return MessageTooLargeError(f"IPC message exceeds the {_MAX_MESSAGE_BYTES}-byte limit")
+    return ConnectionError(f"Core disconnected: {exc}")
 
 
 class IpcError(RuntimeError):
@@ -24,27 +38,31 @@ class SocketClient:
     def __init__(self, host: str, port: int) -> None:
         self._host = host
         self._port = port
-        self._reader: asyncio.StreamReader | None = None
-        self._writer: asyncio.StreamWriter | None = None
+        self._connection: ClientConnection | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._event_handlers: list[EventHandler] = []
 
-    # 建立到 core 守护进程的 TCP 连接
+    # 建立到 Core 的 WebSocket 直连，IPv6 地址需要方括号。
     async def connect(self) -> None:
-        self._reader, self._writer = await asyncio.open_connection(
-            self._host, self._port, limit=_MAX_LINE_BYTES
-        )
+        host = self._host
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            self._connection = await connect(
+                f"ws://{host}:{self._port}/", proxy=None, compression=None,
+                max_size=_MAX_MESSAGE_BYTES, close_timeout=1.0,
+            )
+        except (InvalidHandshake, InvalidURI) as exc:
+            raise ConnectionError(
+                f"Cannot open Core WebSocket at {host}:{self._port}: {exc}"
+            ) from exc
 
-    # 关闭 TCP 连接并等待底层 socket 释放
+    # 结束等待中的命令，再完成 WebSocket 关闭握手。
     async def close(self) -> None:
-        writer, self._writer = self._writer, None
+        connection, self._connection = self._connection, None
         self._fail_pending(ConnectionError("Core disconnected"))
-        if writer is not None:
-            writer.close()
-            try:
-                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
-            except (TimeoutError, OSError):
-                pass
+        if connection is not None:
+            await connection.close()
 
     # 注册服务器推送事件的回调，可多次调用以添加多个 handler
     def on_event(self, handler: EventHandler) -> None:
@@ -52,24 +70,26 @@ class SocketClient:
 
     # 发送 JSON-RPC 命令并等待响应，成功返回 result dict，失败抛出 IpcError
     async def send_command(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if self._writer is None:
+        connection = self._connection
+        if connection is None:
             raise RuntimeError("not connected — call connect() first")
         # 生成该请求的rpc_id
         req_id = str(uuid.uuid4())
         request = JsonRpcRequest(id=req_id, method=method, params=params)
         # 本地就能确认超限，不先发送，也不留下等待响应的 Future。
         try:
-            frame = encode_frame(request, _MAX_LINE_BYTES)
-        except FrameTooLargeError as exc:
+            payload = encode_message(request, _MAX_MESSAGE_BYTES)
+        except MessageTooLargeError as exc:
             raise IpcError(MESSAGE_TOO_LARGE, str(exc)) from exc
         # 创建futrue等待服务端响应
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
         try:
-            self._writer.write(frame)
-            await self._writer.drain()
+            await connection.send(payload, text=True)
             # 服务端按请求 ID 填入 Future 后，这次命令才返回
             return await fut
+        except ConnectionClosed as exc:
+            raise _connection_error(exc) from exc
         finally:
             self._pending.pop(req_id, None)
             if not fut.done():
@@ -79,25 +99,23 @@ class SocketClient:
 
     # 持续读取服务器消息，分发 RPC 响应到 pending future 或事件到 event handler
     async def run_event_loop(self) -> None:
-        if self._reader is None:
+        connection = self._connection
+        if connection is None:
             raise RuntimeError("not connected — call connect() first")
         failure: ConnectionError = ConnectionError("Core disconnected")
         try:
-            while True:
-                try:
-                    line = await self._reader.readline()
-                except (ConnectionResetError, OSError):
+            async for message in connection:
+                if isinstance(message, bytes):
+                    failure = ConnectionError("Core sent a binary message instead of JSON text")
+                    await connection.close(code=1003, reason="Expected a JSON text message")
                     break
-                except (ValueError, asyncio.LimitOverrunError):
-                    # 无法可靠取得这行的 RPC ID；终止连接，明确结束所有等待。
-                    failure = FrameTooLargeError(f"Core response exceeds {_MAX_LINE_BYTES} bytes")
-                    break
-                if not line:
-                    break
-                await self._dispatch(line)
+                await self._dispatch(message)
+        except ConnectionClosed as exc:
+            failure = _connection_error(exc)
         finally:
-            self._fail_pending(failure)
-            await self.close()
+            if self._connection is connection:
+                self._fail_pending(failure)
+                await self.close()
 
     def _fail_pending(self, error: ConnectionError) -> None:
         for fut in self._pending.values():
@@ -105,12 +123,13 @@ class SocketClient:
                 fut.set_exception(error)
         self._pending.clear()
 
-    # 解析单行消息并路由到 pending future（RPC 响应）或 event handler（服务器推送）
-    # 区分出这行数据到底是某个请求的响应还是事件推送
-    async def _dispatch(self, line: bytes) -> None:
+    # 将完整 JSON 消息路由到 RPC 等待者或事件回调。
+    async def _dispatch(self, message: str) -> None:
         try:
-            msg: dict[str, Any] = json.loads(line)
+            msg = json.loads(message)
         except json.JSONDecodeError:
+            return
+        if not isinstance(msg, dict):
             return
         # 如果拿到的是请求的响应
         if "jsonrpc" in msg:

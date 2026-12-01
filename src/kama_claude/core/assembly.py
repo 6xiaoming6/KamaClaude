@@ -59,7 +59,7 @@ def create_agent_loop(
     tools = ToolBatchExecutor(
         context, registry, bus, budget, permission_manager=permission_manager,
         persistence=persistence, session_id=session_id, subagents=subagents,
-        output_preparer=ToolOutputPreparer(compaction, run_path),
+        output_preparer=ToolOutputPreparer(run_path),
     )
     return AgentLoop(
         managed, bus, context=context, tools=tools, context_manager=context_manager,

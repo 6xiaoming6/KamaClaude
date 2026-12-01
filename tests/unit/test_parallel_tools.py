@@ -17,7 +17,6 @@ from kama_claude.core.checkpoint.checkpoint import (
 from kama_claude.core.checkpoint.persistence import RunPersistence
 from kama_claude.core.checkpoint.recovery import SessionRecovery
 from kama_claude.core.compact.history import validate_pairs
-from kama_claude.core.config import CompactionConfig
 from kama_claude.core.context import ExecutionContext, RunStopRequested
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import ToolCallBlock
@@ -268,7 +267,7 @@ async def test_budget_stop_keeps_committed_later_results(tmp_path):
     finally:
         await cleanup(task)
     batch.context.run.tools[0].status = "pending"
-    batch.executor.stop_for_budget("test_budget")
+    batch.executor.stop("test_budget")
     cp = batch.store.checkpoints.load(batch.session.id)
     assert cp.run.tools[1].result["content"] == "read:b"
     assert result_ids(cp.messages) == ["t0", "t1"] and validate_pairs(cp.messages)
@@ -444,7 +443,7 @@ async def test_failure_limit_keeps_already_completed_peer(tmp_path):
         batch.read.per_call[3].set()
         with pytest.raises(BudgetExceeded, match="repeated_tool_failure"):
             await asyncio.wait_for(task, 5)
-        batch.executor.stop_for_budget("repeated_tool_failure")
+        batch.executor.stop("repeated_tool_failure")
         cp = batch.store.checkpoints.load(batch.session.id)
         assert cp.run.tools[4].status == "completed"
         assert cp.run.tools[4].result["content"] == "missing"
@@ -479,9 +478,8 @@ def test_out_of_order_checkpoint_requires_result_and_message(tmp_path, missing):
 # 设计：B 先完成并触发归档失败，A 仍自然结束；重新执行相同批次时调用次数不增加。
 async def test_output_failure_does_not_reexecute_completed_reads(tmp_path, monkeypatch):
     batch = make_batch(tmp_path, ["a", "b"])
-    batch.read.outputs["b"] = ToolResult("x" * 100)
+    batch.read.outputs["b"] = ToolResult("x\n" * 2_001)
     outputs = batch.executor._outputs
-    outputs._config = CompactionConfig(tool_result_limit=10, tool_result_keep=4)
     prepare = outputs.prepare
 
     # 首轮 B 的全文归档失败，不影响工具已经完成的事实。

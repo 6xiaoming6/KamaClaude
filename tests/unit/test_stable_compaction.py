@@ -199,12 +199,12 @@ async def test_thinking_only_removed_from_anthropic_rewritten_projection(provide
 
 # 全文先归档，结果 ID/错误与结构化引用仍由原 ToolResult 提供。
 def test_output_preparer_keeps_full_result_and_references(tmp_path: Path) -> None:
-    result = ToolResult("HEAD" + "x" * 40_000 + "TAIL", tool_references=["remote"])
+    result = ToolResult("HEAD" + "x" * 52_000 + "TAIL", tool_references=["remote"])
     before = copy.deepcopy(result)
-    preparer = ToolOutputPreparer(CompactionConfig(), tmp_path)
+    preparer = ToolOutputPreparer(tmp_path)
     preview = preparer.prepare("call", result)
     assert isinstance(preview, list) and preview[-1] == {"type": "tool_reference", "tool_name": "remote"}
-    assert "chars omitted" in preview[0]["text"]
+    assert "bytes omitted" in preview[0]["text"]
     archive = next((tmp_path / "outputs").glob("*.txt"))
     assert archive.read_text(encoding="utf-8") == result.content
     assert preparer.prepare("call", result) == preview and result == before
@@ -317,5 +317,5 @@ async def test_legacy_pending_tool_prepares_new_output(tmp_path: Path) -> None:
     loop._tools.registry.register(tool)
     await loop.run()
     assert context.run.status == "success" and tool.calls == 1
-    assert "chars omitted" in model.chat.call_args.kwargs["messages"][-1]["content"][0]["content"]
+    assert "bytes omitted" in model.chat.call_args.kwargs["messages"][-1]["content"][0]["content"]
     assert next((tmp_path / "outputs").glob("*.txt")).read_text(encoding="utf-8").endswith("TAIL")

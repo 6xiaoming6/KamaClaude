@@ -56,7 +56,7 @@ class SearchTextTool(FileTool):
         "Literal matching is default; literal=false enables a regex with a per-match timeout. "
         "path may be a directory or a single file. Relative paths use the workspace and external "
         "paths require approval. Skips binary/invalid text, links and ignored entries; reports "
-        "partial scans. Regexes do not span lines. JSON is limited to 8000 characters/50 KiB; "
+        "partial scans. Regexes do not span lines. JSON is limited to 50 KiB; "
         "narrow path/include/pattern when truncated. No matches in a partial scan prove nothing."
     )
     params_model = SearchTextParams

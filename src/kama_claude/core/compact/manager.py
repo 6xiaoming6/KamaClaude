@@ -157,7 +157,9 @@ class ContextManager:
         self._memory = memory
 
     # 请求前只判断压力；输出预览已在工具入口处理，不再改写旧结果。
-    async def prepare(self, system: str, schemas: list[dict[str, Any]]) -> bool:
+    async def prepare(
+        self, system: str, schemas: list[dict[str, Any]], *, overflow: bool = False,
+    ) -> bool:
         context, run, config = self.context, self.context.run, self.config
         retained = retain_skill(context.messages, run.active_skill)
         if retained is not context.messages:
@@ -165,19 +167,26 @@ class ContextManager:
             self._save()
         request = assemble_messages(run, context.messages)
         counter = self._estimator.select(system, request, schemas)
-        pressure = config.auto_threshold > 0 and counter.request(
-            system, request, schemas,
-        ) >= config.trigger_tokens
+        estimate = counter.request(system, request, schemas)
+        pressure = config.auto_threshold > 0 and (overflow or estimate >= config.trigger_tokens)
         result: CompactionResult | None = None
         if pressure and self._compactor is not None:
             await self._bus.publish_safe(ContextCompactionStartedEvent(
                 session_id=self._session_id, run_id=run.run_id,
-                original_tokens=counter.request(system, request, schemas), ts=_now(),
+                original_tokens=estimate, ts=_now(),
             ))
-            result = await self._compactor.prepare_context(
-                context.messages, self._provider, system=system, tool_schemas=schemas,
-                context_messages=assemble_messages(run, []),
-            )
+            prefix = assemble_messages(run, [])
+            if overflow:
+                result = await self._compactor.compact_messages(
+                    context.messages, self._provider, system=system, tool_schemas=schemas,
+                    context_messages=prefix, counter=counter, overflow=True,
+                    outputs_dir=self._run_path / "outputs" if self._run_path else None,
+                )
+            else:
+                result = await self._compactor.prepare_context(
+                    context.messages, self._provider, system=system, tool_schemas=schemas,
+                    context_messages=prefix,
+                )
             if result.compacted:
                 try:
                     snapshot, loaded = validate_candidate(
@@ -191,8 +200,9 @@ class ContextManager:
                         if isinstance(exc, MemoryError) else str(exc)
                     )
                     result.remaining_token_estimate = result.original_token_estimate
-                    context.mark_interrupted(result.reason)
-                    self._save()
+                    if not overflow:
+                        context.mark_interrupted(result.reason)
+                        self._save()
                     await publish_compaction(
                         self._bus, self._session_id, run.run_id, result, self._run_path,
                         report_failure=True,
@@ -213,16 +223,20 @@ class ContextManager:
                     schemas[:] = request_schemas(run) if run.schemas_frozen else schemas
         request = assemble_messages(run, context.messages)
         counter = self._estimator.select(system, request, schemas)
-        if counter.request(system, request, schemas) > config.input_limit:
-            context.mark_interrupted("context_budget_exceeded")
-            self._save()
+        fits = counter.request(system, request, schemas) <= config.input_limit
+        if not fits:
+            if not overflow:
+                context.mark_interrupted("context_budget_exceeded")
+                self._save()
             if result is not None:
                 result.reason = "context_budget_exceeded"
         if result is not None:
             await publish_compaction(
                 self._bus, self._session_id, run.run_id, result, self._run_path,
-                report_failure=not result.compacted or context.is_done(),
+                report_failure=not result.compacted or not fits or context.is_done(),
             )
+        if overflow:
+            return fits and result is not None and result.compacted and not context.is_done()
         return not context.is_done()
 
     def _save(self) -> None:

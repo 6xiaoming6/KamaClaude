@@ -8,22 +8,26 @@ from typing import Any
 import pytest
 
 from kama_claude.core.app import CoreApp
+from kama_claude.core.config import KamaConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import ToolCallBlock
 from kama_claude.core.permissions.manager import PermissionManager
+from kama_claude.core.runner import AgentRunner
+from kama_claude.core.session.manager import SessionManager
+from kama_claude.core.session.store import SessionStore
 from kama_claude.core.tools.builtin.read_file import ReadFileTool
 from kama_claude.core.tools.builtin.write_file import WriteFileTool
 from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
 from kama_claude.core.transport.ipc_broadcaster import IpcEventBroadcaster
 from kama_claude.core.transport.socket_client import IpcError, SocketClient
-from kama_claude.core.transport.socket_server import SocketServer, get_connection_sender
+from kama_claude.core.transport.socket_server import SocketServer
 
 
-# 功能：验证真实 TCP 下外部读取两选项、内部写入三选项，重连后仍能批准原请求
+# 功能：验证真实 WebSocket 上的文件审批选项，以及重连后仍能批准原请求
 # 设计：复用真实 handler、广播器和文件工具，检查非法回答不消费请求及断线不取消调用
 @pytest.mark.parametrize("internal_write", [False, True])
-async def test_file_approval_over_tcp_and_reconnect(
+async def test_file_approval_over_websocket_and_reconnect(
     tmp_path: Path, free_port: int, internal_write: bool,
 ) -> None:
     root = tmp_path / "workspace"
@@ -36,15 +40,15 @@ async def test_file_approval_over_tcp_and_reconnect(
     broadcaster = IpcEventBroadcaster()
     bus = EventBus()
     bus.subscribe(broadcaster.handle)
+    sessions = SessionManager(
+        SessionStore(tmp_path / "sessions"), lambda: AgentRunner(KamaConfig(), bus=bus), bus,
+        permission_manager=manager,
+    )
+    session = await sessions.create("chat")
+    app._sessions, app._broadcaster = sessions, broadcaster
     server = SocketServer("127.0.0.1", free_port, broadcaster=broadcaster)
-    server.register("permission.respond", app._permission_respond_handler)
-
-    # 新连接绑定同一会话并返回仍有效的审批快照
-    async def open_session(params: dict[str, Any]) -> dict[str, Any]:
-        broadcaster.subscribe(get_connection_sender(), ["permission.*"], scope="session:sess-one")
-        return {"pending_permissions": manager.pending_for_session("sess-one")}
-
-    server.register("session.open", open_session)
+    server.register("permission.respond", app._permission_respond_handler, control=True)
+    server.register("session.open", app._session_open_handler)
     await server.start()
     client = SocketClient("127.0.0.1", free_port)
     await client.connect()
@@ -54,7 +58,7 @@ async def test_file_approval_over_tcp_and_reconnect(
     choices = ["allow_once", "deny_once", "always_allow"] if internal_write else ["allow_once", "deny_once"]
     requested: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
 
-    # 收集经过真实 TCP 序列化后的请求内容
+    # 收集经 WebSocket 发送的审批事件。
     async def event_received(event: dict[str, Any]) -> None:
         if event["type"] == "permission.requested" and not requested.done():
             requested.set_result(event)
@@ -62,31 +66,31 @@ async def test_file_approval_over_tcp_and_reconnect(
     client.on_event(event_received)
     tool_task: asyncio.Task[Any] | None = None
     try:
-        await client.send_command("session.open", {"session_id": "sess-one"})
+        await client.send_command("session.open", {"session_id": session.id})
         call = ToolCallBlock(
             id="file-call", name="write_file" if internal_write else "read_file",
             input={"path": "./outputs.txt", "content": "updated"} if internal_write else {"path": str(archive)},
         )
         tool_task = asyncio.create_task(invoke_tool(
             registry, call,
-            bus, "run-one", permission_manager=manager, session_id="sess-one",
+            bus, "run-one", permission_manager=manager, session_id=session.id,
         ))
         event = await asyncio.wait_for(requested, 3)
         assert event["resolved_path"] == str(archive)
         assert event["allowed_decisions"] == choices
-        for session_id, run_id in (("other", "run-one"), ("sess-one", "other")):
+        for session_id, run_id in (("other", "run-one"), (session.id, "other")):
             with pytest.raises(IpcError) as wrong_owner:
                 await client.send_command("permission.respond", {
                     "request_id": event["request_id"], "decision": "allow_once",
                     "session_id": session_id, "run_id": run_id,
                 })
             assert wrong_owner.value.code == -32602
-        assert len(manager.pending_for_session("sess-one")) == 1
+        assert len(manager.pending_for_session(session.id)) == 1
         with pytest.raises(IpcError) as invalid:
             await client.send_command("permission.respond", {
                 "request_id": event["request_id"],
                 "decision": "always_deny" if internal_write else "always_allow",
-                "session_id": "sess-one", "run_id": "run-one",
+                "session_id": session.id, "run_id": "run-one",
             })
         assert invalid.value.code == -32602
         assert not tool_task.done()
@@ -95,7 +99,7 @@ async def test_file_approval_over_tcp_and_reconnect(
         client = SocketClient("127.0.0.1", free_port)
         await client.connect()
         reader = asyncio.create_task(client.run_event_loop())
-        snapshot = await client.send_command("session.open", {"session_id": "sess-one"})
+        snapshot = await client.send_command("session.open", {"session_id": session.id})
         pending = snapshot["pending_permissions"][0]
         assert pending["resolved_path"] == str(archive)
         assert pending["allowed_decisions"] == choices
@@ -103,19 +107,19 @@ async def test_file_approval_over_tcp_and_reconnect(
         await client.send_command("permission.respond", {
             "request_id": pending["request_id"],
             "decision": "always_allow" if internal_write else "allow_once",
-            "session_id": "sess-one", "run_id": "run-one",
+            "session_id": session.id, "run_id": "run-one",
         })
         result = await asyncio.wait_for(tool_task, 3)
         if internal_write:
             assert not result.is_error
             assert archive.read_text(encoding="utf-8") == "updated"
             assert len(manager._file_grants) == 1
-            # 同一目标的下一次调用无需再经 TCP 审批，也没有新增等待对象。
+            # 同一目标的下一次调用复用授权，没有新增等待对象。
             repeated = await asyncio.wait_for(invoke_tool(
-                registry, call, bus, "run-two", permission_manager=manager, session_id="sess-one",
+                registry, call, bus, "run-two", permission_manager=manager, session_id=session.id,
             ), 3)
             assert not repeated.is_error and not manager._pending
-            manager.cancel_session("sess-one")
+            manager.cancel_session(session.id)
             assert not manager._file_grants
         else:
             assert result.content.endswith("1 | archived result")
@@ -123,7 +127,7 @@ async def test_file_approval_over_tcp_and_reconnect(
         with pytest.raises(IpcError) as replay:
             await client.send_command("permission.respond", {
                 "request_id": pending["request_id"], "decision": "allow_once",
-                "session_id": "sess-one", "run_id": "run-one",
+                "session_id": session.id, "run_id": "run-one",
             })
         assert replay.value.code == -32602
     finally:

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import re
 import threading
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from kama_claude.core.config import ToolSearchConfig
 from kama_claude.core.discovery.embedding import Embedder, LocalE5Embedder
 from kama_claude.core.discovery.model import CatalogTool
 from kama_claude.core.discovery.store import CatalogStore
+from kama_claude.core.discovery.vector_store import normalized, open_vector_index
 
 log = logging.getLogger(__name__)
 
@@ -49,18 +49,6 @@ def reciprocal_rank_fusion(rankings: list[list[tuple[str, float]]]) -> list[tupl
         for rank, (name, _) in enumerate(ranking, 1):
             scores[name] = scores.get(name, 0.0) + 1 / (60 + rank)
     return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
-
-
-# 同时校验维度和有限数值，损坏缓存会被覆盖而不是传播到排序中。
-def normalized(vector: list[float], dimension: int | None = None) -> list[float]:
-    if not vector or (dimension is not None and len(vector) != dimension):
-        raise ValueError("embedding dimension mismatch")
-    if any(not math.isfinite(value) for value in vector):
-        raise ValueError("embedding contains invalid numbers")
-    norm = math.hypot(*vector)
-    if not norm or not math.isfinite(norm):
-        raise ValueError("embedding has zero norm")
-    return [value / norm for value in vector]
 
 
 @dataclass(frozen=True)
@@ -121,29 +109,23 @@ class ToolRetriever:
     ) -> list[tuple[str, float]]:
         key = self._embedder.fingerprint()
         query = normalized(self._embedder.query(background, description))
-        vectors: dict[str, list[float]] = {}
-        missing: dict[str, CatalogTool] = {}
-        for tool in tools:
-            vector = self.store.vector(key, tool.search_text_hash)
-            if vector is None or len(vector) != len(query):
-                missing[tool.search_text_hash] = tool
-            else:
-                vectors[tool.search_text_hash] = vector
-        if missing:
-            encoded = self._embedder.documents([tool.search_text for tool in missing.values()])
-            if len(encoded) != len(missing):
-                raise ValueError("embedding batch size mismatch")
-            fresh = {
-                text_hash: normalized(vector, len(query))
-                for text_hash, vector in zip(missing, encoded, strict=True)
-            }
-            self.embedding_recomputations += len(fresh)
-            self.store.save_vectors(key, fresh)
-            vectors.update(fresh)
+        texts = {tool.search_text_hash: tool.search_text for tool in tools}
+        with open_vector_index(self.store.path, key, len(query)) as index:
+            missing = index.missing(set(texts))
+            if missing:
+                cached = index.legacy_vectors(missing)
+                needed = sorted(missing - cached.keys())
+                if needed:
+                    encoded = self._embedder.documents([texts[item] for item in needed])
+                    cached.update(
+                        (text_hash, normalized(vector, len(query)))
+                        for text_hash, vector in zip(needed, encoded, strict=True)
+                    )
+                    self.embedding_recomputations += len(needed)
+                index.save(cached)
+            neighbors = dict(index.nearest(query, set(texts), limit=10))
         scores = [
-            (tool.public_name, sum(a * b for a, b in zip(
-                query, vectors[tool.search_text_hash], strict=True,
-            ))) for tool in tools
+            (tool.public_name, neighbors[tool.search_text_hash])
+            for tool in tools if tool.search_text_hash in neighbors
         ]
-        return sorted((item for item in scores if item[1] > 0),
-                      key=lambda item: (-item[1], item[0]))[:10]
+        return sorted(scores, key=lambda item: (-item[1], item[0]))[:10]

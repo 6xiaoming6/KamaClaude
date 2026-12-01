@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -9,21 +10,25 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from kama_claude.core.checkpoint.checkpoint import CheckpointError
+from kama_claude.core.compact.budget import archive_tool_output
 from kama_claude.core.compact.estimator import TokenCounter, TokenEstimator
 from kama_claude.core.compact.history import (
     SUMMARY_ACK,
     SUMMARY_MARKER,
+    is_user_request,
     split_history,
     validate_pairs,
 )
 from kama_claude.core.config import CompactionConfig
 from kama_claude.core.events.bus import EventBus
+from kama_claude.core.llm.errors import ContextWindowExceeded
 from kama_claude.core.run_budget import BudgetExceeded
 
 if TYPE_CHECKING:
     from kama_claude.core.llm.base import LLMProvider
 
 logger = logging.getLogger(__name__)
+_OVERFLOW_SUMMARY_ATTEMPTS = 3
 _COMPACT_PROMPT = """Generate a historical handoff summary, not a new business answer.
 Do not call any tools. Summarize ONLY the old records specified below; the recent
 records will be retained verbatim and are supplied for understanding corrections.
@@ -66,6 +71,75 @@ def write_summary(directory: Path, summary: str) -> None:
         (directory / f"summary_{stamp}.md").write_text(summary, encoding="utf-8")
     except OSError:
         logger.exception("cannot export summary after checkpoint commit")
+
+
+def _overflow_records(
+    old: list[dict[str, Any]], outputs_dir: Path | None,
+) -> list[dict[str, Any]]:
+    # 应急摘要使用临时文本投影，不会把旧工具调用重放给 API。
+    records = []
+    for message in old:
+        content = message.get("content")
+        if isinstance(content, list):
+            blocks = []
+            for block in content:
+                kind = block.get("type")
+                if kind in ("thinking", "redacted_thinking"):
+                    continue
+                if kind == "image":
+                    blocks.append({"type": "text", "text": "[Image omitted from summary input]"})
+                    continue
+                if kind == "tool_result":
+                    body = block.get("content", "")
+                    if isinstance(body, list):
+                        body = json.dumps([
+                            part for part in body if part.get("type") in ("text", "tool_reference")
+                        ], ensure_ascii=False)
+                    if isinstance(body, str) and len(body) > 1024:
+                        location = "conversation history"
+                        if outputs_dir is not None:
+                            location = str(archive_tool_output(
+                                str(block.get("tool_use_id", "")), body, outputs_dir,
+                            ))
+                        body = body[:1024] + f"\n[Earlier tool result continued in {location}]"
+                    block = {**block, "content": body}
+                blocks.append(block)
+            content = blocks
+        records.append({"role": message["role"], "content": content})
+    return records
+
+
+def _overflow_summary_requests(
+    records: list[dict[str, Any]], prefix: list[dict[str, Any]], instruction: str,
+) -> Iterator[list[dict[str, Any]]]:
+    original_count = len(records)
+    for _ in range(_OVERFLOW_SUMMARY_ATTEMPTS):
+        if not records:
+            return
+        # 被省略的早期记录仍在完整会话历史里，摘要不能把它们当作已核实的内容。
+        omitted = original_count - len(records)
+        content = (
+            instruction
+            + "\nAll records below are old. Recent originals are kept outside this request. "
+            + f"{omitted} oldest records were omitted to fit; do not infer their contents. "
+            + "Preserve archive paths that matter for continuing the task."
+            + "\nOLD RECORDS:\n"
+            + json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+        )
+        yield [*prefix, {"role": "user", "content": content}]
+        records = _without_oldest_exchange(records)
+
+
+def _without_oldest_exchange(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # 优先移除一个完整轮次，单轮过长时保留其目标，只移除最旧的完整工具交互。
+    next_turn = next((i for i in range(1, len(records)) if is_user_request(records[i])), None)
+    if next_turn is not None:
+        return records[next_turn:]
+    replies = [i for i, record in enumerate(records) if record["role"] == "assistant"]
+    if replies:
+        next_reply = replies[1] if len(replies) > 1 else len(records)
+        return [*records[:replies[0]], *records[next_reply:]]
+    return []
 
 
 class Compactor:
@@ -121,6 +195,8 @@ class Compactor:
         system: str = "", tool_schemas: list[dict[str, Any]] | None = None,
         context_messages: list[dict[str, Any]] | None = None,
         counter: TokenCounter | None = None,
+        overflow: bool = False,
+        outputs_dir: Path | None = None,
     ) -> CompactionResult:
         schemas = tool_schemas or []
         prefix = context_messages or []
@@ -144,7 +220,7 @@ class Compactor:
         try:
             old, recent = split_history(
                 messages, self._config.keep_recent_turns, recent_budget,
-                counter, mcp_names=native_names,
+                counter, mcp_names=native_names, require_old=overflow,
             )
         except ValueError as exc:
             unchanged.reason = str(exc)
@@ -163,28 +239,51 @@ class Compactor:
         instruction = (
             _COMPACT_PROMPT + f"\nAim for about {target_tokens} tokens or fewer; "
             "this is a soft target. Use more only to preserve essential continuation facts."
-            + "\nOLD record numbers (1-based, excluding automatic context): " + ", ".join(ranges)
         )
+        if not overflow:
+            instruction += "\nOLD record numbers (1-based, excluding automatic context): "
+            instruction += ", ".join(ranges)
         if focus.strip():
             instruction += "\nUser focus: " + focus.strip()
-        summary_request = [*request, {"role": "user", "content": instruction}]
+        summary_requests: Iterator[list[dict[str, Any]]] = iter([
+            [*request, {"role": "user", "content": instruction}],
+        ])
         summary_limit = self._config.summary_input_limit
-        summary_counter = self._estimator.select(system, summary_request, schemas, kind="summary")
-        if summary_counter.request(system, summary_request, schemas) > summary_limit:
-            unchanged.reason = "summary_input_too_large"
-            return unchanged
-        unchanged.llm_used = True
-        try:
-            response = await provider.chat(
-                messages=summary_request, tool_schemas=schemas, bus=EventBus(),
-                run_id="compact", step=0, system=system,
-                max_output_tokens=self._config.summary_max_tokens,
+        if overflow:
+            try:
+                records = _overflow_records(old, outputs_dir)
+            except OSError:
+                logger.exception("cannot archive old output for overflow recovery")
+                unchanged.reason = "overflow_archive_failed"
+                return unchanged
+            summary_requests = _overflow_summary_requests(records, prefix, instruction)
+            # 本地曾低估真实用量，压缩请求必须明显小于刚被拒绝的请求。
+            summary_limit = min(summary_limit, int(before * 0.9))
+        for summary_request in summary_requests:
+            summary_counter = self._estimator.select(
+                system, summary_request, schemas, kind="summary",
             )
-        except (CheckpointError, BudgetExceeded):
-            raise
-        except Exception:
-            logger.exception("summary request failed; preserving original history")
-            unchanged.reason = "summary_request_failed"
+            if summary_counter.request(system, summary_request, schemas) > summary_limit:
+                unchanged.reason = "summary_input_too_large"
+                continue
+            unchanged.llm_used = True
+            try:
+                response = await provider.chat(
+                    messages=summary_request, tool_schemas=schemas, bus=EventBus(),
+                    run_id="compact", step=0, system=system,
+                    max_output_tokens=self._config.summary_max_tokens,
+                )
+            except (CheckpointError, BudgetExceeded):
+                raise
+            except ContextWindowExceeded:
+                unchanged.reason = "summary_input_too_large"
+                continue
+            except Exception:
+                logger.exception("summary request failed; preserving original history")
+                unchanged.reason = "summary_request_failed"
+                return unchanged
+            break
+        else:
             return unchanged
         summary = response.text.strip()
         tokens = max(counter.count(summary), response.usage.output_tokens if response.usage else 0)

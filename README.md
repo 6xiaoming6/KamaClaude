@@ -34,7 +34,7 @@ DeepSeek / Anthropic 使用原生延迟加载模式：完整目录及顺序在�
 
 看到候选后，调用 `get_tool_schema({"names":["github__get_issue","github__list_comments"]})`；确认加载成功，下一步再调用业务工具。不能跳过候选搜索，也不能把首次搜索与猜测候选的加载放在同一模型回复中。重复名称自动去重；当前上下文已激活的工具只返回 `already_loaded`，不重复返回引用。超出 Schema 预算的工具不加载。搜索和加载均不授予执行权限。
 
-关键词去掉首尾空白后每项为 1～100 字符，描述最多 2000 字符。候选及激活列表随检查点保存；压缩保留近期必需的真实加载记录，并从激活列表移除已丢弃引用的工具，下次需要时可以重新加载。数据库与向量缓存格式不变，旧 `search_tool` 不再注册；冻结旧工具定义的中断 Run 仍按原规则拒绝续跑，可终止旧 Run 后开始新任务。详见[渐进式 MCP 工具加载](docs/MCP-Progressive-Loading.md)。
+关键词去掉首尾空白后每项为 1～100 字符，描述最多 2000 字符。候选及激活列表随检查点保存；压缩保留近期必需的真实加载记录，并从激活列表移除已丢弃引用的工具，下次需要时可以重新加载。旧 `search_tool` 不再注册；冻结旧工具定义的中断 Run 仍按原规则拒绝续跑，可终止旧 Run 后开始新任务。详见[渐进式 MCP 工具加载](docs/MCP-Progressive-Loading.md)。
 
 **加载工具或 Skill，就获得执行权限了吗？**
 
@@ -44,7 +44,7 @@ DeepSeek / Anthropic 使用原生延迟加载模式：完整目录及顺序在�
 
 ```mermaid
 flowchart TD
-    UI[TUI / CLI 输入] --> IPC[TCP · JSON-RPC · NDJSON]
+    UI[TUI / CLI 输入] --> IPC[WebSocket · JSON-RPC]
     IPC --> SM[SessionManager：保存输入，登记后台任务]
     SM --> R[Runner：准备 Context，装配组件]
     R --> L[AgentLoop：ready → llm → tools]
@@ -84,7 +84,7 @@ flowchart TD
 
 ## 启动
 
-需要 Python **3.12** 和 uv，支持 Windows、macOS、Linux。以下命令从本仓库根目录执行，Core 启动目录成为本轮固定 workspace。用于其他仓库时，在已安装本包的环境中从目标目录启动 Core。Windows 的命令工具默认运行本机 cmd；当前没有 Docker 执行环境。
+需要 Python **3.12** 和 uv，支持 Windows、macOS、Linux。以下命令从本仓库根目录执行，Core 启动目录成为本轮固定 workspace。用于其他仓库时，在已安装本包的环境中从目标目录启动 Core。命令工具默认使用本机 Docker 的 Linux 容器；显式选择 host 后端时，Windows 使用 cmd。
 
 ```text
 uv sync
@@ -181,7 +181,7 @@ list_dir / find_files → search_text → get_file_outline → read_symbol / rea
 
 这些是语法级导航，不解析导入、头文件、继承关系或运行时类型，不展开 C++ 宏和 Rust 宏，也不提供引用查询。C++ 类外限定函数仅在同文件存在对应类型声明时进一步归为方法；复杂声明或解析不完整时，结合 `search_text` 和 `read_file` 核对源码。能力测试使用真实语法包，不等于编译通过或真实模型任务效果验证。
 
-新符号工具及结构化查找/搜索结果最多 8,000 字符、50 KiB，按完整记录或整行源码限长，避免 JSON 被通用预览截坏。它们仍计入模型输入预算。目录扫描沿用忽略规则、不跟随链接，受 5 秒、20 MiB 读取和 20,000 条目录项预算约束；符号解析每文件最多 1 MiB。`truncated=true` 表示需要缩小范围，不能以部分扫描的空结果证明符号不存在。未支持语言继续使用文本工具。
+符号工具及结构化查找、搜索结果最多 50 KiB。按完整记录或整行源码限长，保留有效 JSON。因输出限额移除记录时，`omitted_records` 给出省略数量。结果仍计入模型输入预算。目录扫描沿用忽略规则、不跟随链接，受 5 秒、20 MiB 读取和 20,000 条目录项预算约束。符号解析每文件最多 1 MiB。`truncated=true` 表示需要缩小范围。部分扫描的空结果仅表示在已扫描范围内没有找到符号。未支持语言继续使用文本工具。
 
 安装运行 `uv sync --inexact` 可保留当前环境已有可选依赖。Tree-sitter 运行时约束为 `>=0.25.2,<0.26`，规避在位置属性读取中复现的 0.26.0 原生内存错误，并验证了现有 Bash 解析。新增工具和 Schema 变化仍受冻结定义校验约束：升级前先完成或终止旧中断 Run，不自动替换其工具目录。
 
@@ -189,9 +189,10 @@ list_dir / find_files → search_text → get_file_outline → read_symbol / rea
 
 - **固定前缀**：基础/角色提示＋全局用户 `AGENTS.md`＋项目用户 `AGENTS.md`，同一 Run 内冻结；完整允许工具目录与顺序同样冻结；非原生兼容模式的可见子集可按需变化，恢复使用保存值。
 - **自动记忆**：全局 `AGENTS.auto.md` 和项目 `MEMORY.md` 索引通过标准上下文消息注入，不写入完整对话。普通步骤复用快照；真正采用摘要后刷新并与候选历史一起提交。主题详情通过 `memory_read` 按需读取，`memory_write` 维护自动信息和项目主题。
-- **输出入口限长**：普通工具正文超过 32,000 字符时，先保存结果并归档全文，再把头尾共 24,000 字符的预览放进工作历史。输出整理失败会中断，已完成工具不重跑。
+- **输出入口限长**：普通工具正文超过 2,000 行或 50 KiB 时，先归档已经捕获的全文，再把开头和末尾的省略提示放进工作历史。提示给出归档路径及省略的行数和字节数。输出整理失败会中断，已完成工具不重跑。
 - **请求前估算**：使用有效的上次实际输入＋输出 Usage，加上新增部分 UTF-8 字节数除以四向上取整；前缀改变则重新全文估算。没有 tokenizer 或动态阈值校准。
 - **历史摘要**：默认有效上下文窗口为 1M，输入估算达到其中 80%（约 800K）时尝试一次；优先保留最近三轮，工具调用与结果不可拆开。旧历史合并成一份六节结构化摘要，校验后才保存。`/compact` 与自动入口共用规则，未达阈值不调用摘要模型。
+- **服务端超限恢复**：自动摘要开启且本步尚未收到流式正文时，明确的 API 上下文超限会触发一次应急压缩。只发送缩小后的旧历史给摘要模型，长工具结果用短预览和归档路径表示。摘要输入仍超限时，从摘要输入中移除最旧的完整轮次或工具交互，最多尝试三次。候选通过校验和检查点提交后，在原 Step 重试一次。正式请求再次超限或压缩未成功时，以 `context_window_exceeded` 中断。
 - **Skill**：只从 `~/.kama/skills/<name>/SKILL.md` 加载。system prompt 简列可用名称和描述，要求相关任务先调用 `load_skill(name)`；工具描述不携带目录，正文按需进入工作历史。也可输入 `/review src`。每个 Run 最多一个活动 Skill，目录随 system 冻结，正文随检查点保存，压缩后按需补回。内置 review、summarize、orchestrate、init、github-issue-fix 示例；首次使用及升级时只补齐尚未安装的新名称，不覆盖用户内容，也不恢复主动删除的示例。
 
 旧 `context.md`、`notes.md` 不再自动读取或迁移；已删除 `note_save`、`/memory` 和 `memory.inspect`。用户维护的 `AGENTS.md` 对内置写入工具只读。Skill 不覆盖基础 system，不扩大工具白名单。
@@ -248,8 +249,6 @@ keep_recent_turns = 3
 recent_history_ratio = 0.20       # 1M 下近期原文最多约 200K
 summary_max_ratio = 0.03125       # 摘要硬上限 32K
 summary_target_ratio = 0.0078125  # 摘要软目标最多 8K
-tool_result_limit = 32000        # 固定字符数
-tool_result_keep = 24000
 
 [subagent]
 max_active = 2
@@ -278,7 +277,7 @@ Run 的累计执行时间包含模型、工具和审批等待；恢复不重置�
 
 升级时移除旧的 `output_reserve_tokens`、`recent_token_budget`、`summary_max_tokens`、`global_auto_tokens`、`project_index_tokens`、`max_loaded_schema_tokens` 及对应旧环境变量；检测到旧字段会明确提示迁移，不静默混用。自动记忆保持精简的小比例；缩小窗口后，超额的自动文件需精简或调高比例，不会被自动截断。配置加载需重启 Core。新 Run 的 MCP Schema 额度按比例推导后随检查点冻结，旧 Run 续跑保留已提交限制；步数和累计 Token、时间限额也保持原有恢复语义。
 
-工具输出限长保持固定：超过 32000 字符归档，头尾预览共 24000 字符，减少阅读代码时过早裁剪；文件、命令的 IO 大小限制不随窗口放大。累计 Token 和执行时间是多次请求的成本保护，不是单次上下文份额，继续独立配置。
+普通工具文本固定最多 2,000 行且不超过 50 KiB（UTF-8 字节，包含截断提示），与模型窗口大小无关。结构化搜索结果按完整记录限长，保留 JSON 格式。旧配置 `tool_result_limit`、`tool_result_keep` 和环境变量 `KAMA_COMPACT_TOOL_LIMIT`、`KAMA_COMPACT_TOOL_KEEP` 已不生效。Bash 仍在采集端最多捕获 64 KiB，归档可回读的是已捕获的部分。累计 Token 和执行时间继续独立配置。
 
 以上默认面向代码阅读、局部修改和测试验证。步数暂不设上限，但正常完成、取消、30 分钟执行时间、重复失败及无进展保护仍会结束本轮。TOML 或 `KAMA_MAX_STEPS` 设置正整数可重新启用步数限制，负数无效。主、子 Agent 沿用本轮冻结的限制，恢复不会因更改配置而重置旧 Run 的预算。
 
@@ -303,7 +302,7 @@ max_loaded_schema_ratio = 0.01
 # model_path = "C:/models/multilingual-e5-small"
 ```
 
-语义检索使用 Sentence Transformers 的 multilingual-e5-small：`uv sync --extra retrieval` 安装可选依赖。不指定模型目录时首次下载并缓存；指定目录时离线读取。依赖或模型不可用会明确降级为 `keyword_only`。工具目录只在启动和重新连接时同步；完整列表拉取成功后按定义哈希事务更新，检索文本和模型指纹未变时复用向量。
+使用 `uv sync --extra retrieval` 安装本地 E5 和 `sqlite-vec`。模型目录留空时首次下载并缓存；指定目录时离线读取。向量存入现有 SQLite 文件的 `vec0` 表，按当前 Run 白名单执行原生精确 Top-K 查询，只把近邻返回给 Python。有效旧向量随查询迁移，检索文本和模型指纹未变时复用。依赖、模型或向量库不可用会明确降级为 `keyword_only`。工具目录在启动和重新连接时同步，完整列表拉取成功后按定义哈希事务更新。
 
 ## Run 级 Docker 命令沙箱
 
@@ -316,9 +315,11 @@ uv run kama-core
 
 镜像包含 Python 3.12、pip、pytest、Node.js 24、npm、Git 和 Bash。运行时不自动拉取或构建镜像；Docker 不可用就明确失败，不会偷偷执行宿主命令。需要本机执行时显式配置 `KAMA_EXECUTION_BACKEND=host`，重启 Core 后对新 Run 生效。
 
-每个 Run 第一次实际执行 Bash 时创建一个容器，后续通过 `docker exec` 复用。仅把本轮工作区挂载为 `/workspace`，非 root、只读根文件系统，提供有限的可写 `/tmp` 和用户目录。默认 2 CPU、2 GiB 内存、128 个进程，允许 bridge 联网，不映射端口、不挂 Docker socket。创建时遮蔽根目录已有 `.env` 与 `.env.*`，保留 `.env.example`，宿主原文件不变。
+每个 Run 第一次实际执行 Bash 时创建一个容器，后续通过 `docker exec` 复用。仅把本轮工作区挂载为 `/workspace`，非 root、只读根文件系统，提供有限的可写 `/tmp` 和用户目录。默认 2 CPU、2 GiB 内存、128 个进程，使用 `none` 网络，不映射端口、不挂 Docker socket。创建时遮蔽根目录已有 `.env` 与 `.env.*`，保留 `.env.example`，宿主原文件不变。
 
-命令每次从 `/workspace` 开始，`cd`、`export` 不跨调用保留；工作区文件、用户安装依赖和临时文件可在容器存续期间复用。Runner 退出、异常或取消时回收；TUI 断线不结束 Run，也不销毁容器。超时或失联时销毁容器并保留未知结果确认，恢复使用新容器，不复活旧进程。配置、限制和阅读入口见 [Docker 沙箱说明](./docs/Docker-Run-Sandbox.md)。
+需要下载依赖或访问远程服务时，模型显式调用 `bash(command=..., require_network=true, network_reason="下载测试依赖")`。后端先检查命令权限，再单独请求“允许当前 Run 联网 / 拒绝联网”；`full` 也不能跳过联网审批。批准后，同一容器切换到 bridge，保留之前的文件和依赖，直到本轮容器销毁。授权覆盖整个容器，包括其后台进程，不是单条命令或域名白名单。拒绝或超时不执行这条命令；网络错误不会自动开放网络或自动重试。
+
+命令每次从 `/workspace` 开始，`cd`、`export` 不跨调用保留；工作区文件、用户安装依赖和临时文件可在容器存续期间复用。Runner 退出、异常或取消时回收；TUI 断线不结束 Run，也不销毁容器。超时或失联时销毁容器并保留未知结果确认，恢复使用新容器，不复活旧进程或恢复联网授权。新 Run、子 Agent 的独立 Run 均默认断网。配置、限制和阅读入口见 [Docker 沙箱说明](./docs/Docker-Run-Sandbox.md)。
 
 ```toml
 [execution]
@@ -333,7 +334,15 @@ pids_limit = 128
 
 ## 文件、命令与审批
 
-按 `Ctrl+P` 切换当前会话的审批模式，顶部显示 Core 确认的实际模式，`Esc` 关闭选择框。模式弹窗和连接使用独立 Worker 组，切换不会取消 TCP 连接或正在等待的请求。
+`write_file(path, content, mode)` 默认 `overwrite`，创建文件或覆盖全部内容。
+`create` 仅在路径不存在时创建，已有目标返回 `conflict`。
+`append` 要求已有 UTF-8 文件，按传入文本追加，换行由调用者提供，写后文件仍限 1 MiB。
+`edit_file` 用于替换文件中唯一匹配的一段旧文本。
+
+`write_file` 和 `edit_file` 在执行前把批准的实际路径和前后内容哈希写入检查点。
+继续中断 Run 时，内容符合预期就补记完成，仍是原内容就自动重试。重试复用原调用的批准，目标变化、策略明确禁止或内容冲突都会结束该 Run。Bash 等缺少可验证文件意图的操作仍按未知结果流程处理。
+
+按 `Ctrl+P` 切换当前会话的审批模式，顶部显示 Core 确认的实际模式，`Esc` 关闭选择框。模式弹窗和 WebSocket 连接使用独立的 Worker 组，切换时连接和请求继续运行。
 
 | 操作 | ASK（默认） | APPROVE | FULL |
 |---|---|---|---|
@@ -352,7 +361,7 @@ Bash 按实际后端独立判断：Docker 始终使用 Bash AST，包括 Windows
 
 模式保存在 `PermissionManager.session_premission_modes`，只在当前 Core 内存中生效；主、子 Agent 共用所属会话模式。断线重连保留，切换会话同步对应模式，关闭会话清除，Core 重启默认恢复 ASK。切换只影响后续工具调用，已发出的审批仍需按原选项回答，正在执行的工具不会被撤回。模式通过 `session.set_permission_mode` 修改，并向同一会话的前端广播；不写入检查点或模型参数。
 
-审批与隔离是两层：Docker Bash 受容器边界限制，host 模式是明确的宿主执行。工作区内的真实文件仍能被获批命令修改或删除；远程 MCP 的能力不由本地容器约束。文件工具对 `AGENTS.md` 的保护不等于容器内 Shell 对该文件只读。允许联网也不保证阻止访问可达的局域网服务或上传工作区内容。
+审批与隔离是两层：Docker Bash 受容器边界限制，host 模式是明确的宿主执行。Docker 联网另行审批，不受三种命令审批模式放行；批准联网仍不能绕过明确禁止的命令。工作区内的真实文件仍能被获批命令修改或删除；远程 MCP 的能力不由本地容器约束。文件工具对 `AGENTS.md` 的保护不等于容器内 Shell 对该文件只读。批准 bridge 联网后仍可能访问可达的局域网服务或上传工作区内容；Core 的模型请求和 MCP 连接不受 Bash 容器断网影响。
 
 ## 子 Agent 协作
 
@@ -402,15 +411,17 @@ agent_cancel(run_ids=["unneeded-child"])
 
 启动日志只输出明确挑选的配置摘要，例如模型、步数、预算和 MCP 服务数量，不输出完整配置对象、请求头、环境变量值、MCP URL 或启动参数。JSON 日志使用真正的 JSON 序列化；引号、换行及异常堆栈会被转义，保持每条记录一行。这不是对任意业务消息或 Trace 内容的通用脱敏。
 
-通信单帧上限为 64 MiB，按 UTF-8 字节计量。`session.open` 返回历史首屏、`next_cursor` 和固定 `history_end`；后续通过 `session.get_history` 分页，TUI 自动加载完整快照。每页目标为 1 MiB 或 200 条消息，单条消息不拆分；单条或快照其他字段仍超帧时明确返回错误，不静默截断。无法解析所属请求的超限输入会关闭连接并结束所有等待，Core 业务 Run 保持独立。
+WebSocket 单条消息上限为 64 MiB，按 UTF-8 字节计量。`session.open` 返回历史首屏、`next_cursor` 和固定的 `history_end`。TUI 接着调用 `session.get_history` 分页加载完整快照，每页目标为 1 MiB 或 200 条消息。发送前发现 RPC 消息超限时返回 `-32033`。收到超限 WebSocket 消息时以 `1009` 关闭连接，结束该连接上等待中的 RPC。
 
 ## 通信保护与关闭
 
+CLI 和 TUI 默认连接 `ws://127.0.0.1:7437/`，每条 WebSocket 文本消息承载一个 JSON 对象。地址与端口由 `KAMA_HOST` 和 `KAMA_PORT` 控制，Core 拒绝带 `Origin` 的浏览器握手。升级时先用旧版关闭运行中的 Core，再同时升级 Core 和 CLI／TUI。
+
 服务端先校验请求、检查额度，再创建并登记 Task。普通请求默认每连接 8 个、全局 64 个；`permission.respond`、`core.ping`、`core.shutdown`、`session.interrupt` 与权限模式切换使用独立控制额度，每连接 2 个、全局 8 个。额度包含 handler 执行和等待响应写出；超额返回 `-32034 Server busy`，没有无限排队的请求 Task。
 
-每条连接只有一个 `ConnectionSender`：RPC 响应、事件和历史回放共用 FIFO 发送队列。实时广播快速入队，RPC 和回放等待各自帧写出；切换会话只更新订阅，不销毁发送器。队列最多 128 帧、64 MiB＋1 字节，包含发送中的帧；`drain()` 超时为 5 秒。队列满、超时或写入失败只断开对应连接，并明确结束发送等待。已提交历史与执行状态通过重新打开会话同步，未提交 token 不保证补齐。
+每条连接的 RPC 响应、事件和历史回放共用一个 `ConnectionSender`。实时广播快速入队，RPC 和回放等待各自的 `ws.send()` 完成。队列最多容纳 128 条消息、64 MiB 正文，包含发送中的消息。队列满、发送超过 5 秒或写入失败时，仅断开对应连接并结束发送等待。客户端重连后通过 `session.open` 同步已提交历史、执行状态和待审批请求。
 
-Core 退出先停止新业务接入，已有连接仍能回答审批；普通请求返回 `-32035 Server shutting down`。然后取消并保存业务 Run、关闭 MCP，再回收请求和发送器、关闭 TCP 与 Trace。请求取消等待、发送排空及连接关闭各有 2 秒等待上限；不配合取消的协程会被记录并再次取消，不能承诺强制终止。客户端断线时只回收该连接的 RPC，已登记业务 Run 继续由 Core 持有。
+Core 退出先停止新业务接入，已有连接仍能回答审批，普通请求返回 `-32035 Server shutting down`。Core 随后取消并保存业务 Run、关闭 MCP，再回收请求、发送器、WebSocket 连接与 Trace。请求取消等待、发送排空和关闭握手各有 2 秒等待上限。不配合取消的协程会被记录并再次取消。客户端断线时只回收该连接的 RPC，已登记的业务 Run 继续由 Core 持有。
 
 请求 Task 与业务 Task 的区别见 [socket_server.py](./src/kama_claude/core/transport/socket_server.py)、[sender.py](./src/kama_claude/core/transport/sender.py) 和 [session/manager.py](./src/kama_claude/core/session/manager.py)。客户端接收回调仍按顺序执行，须快速返回；需要等待 RPC 的工作应安排到独立 worker。
 
@@ -423,7 +434,7 @@ uv run mypy src
 uv run python scripts/gen_protocol_doc.py --check
 ```
 
-这里的 `integration` 标记专指付费模型测试；非付费命令仍覆盖真实 TCP、Core 进程重启、MCP JSON/SSE 与 TUI。Embedding 真实离线验证需配置 `KAMA_TEST_E5_MODEL_PATH`。测试数量和实测结果以运行输出为准；机制测试不代表真实代码修复成功率或 Prompt Cache 收益。
+这里的 `integration` 标记专指付费模型测试；非付费命令仍覆盖真实 WebSocket、Core 进程重启、MCP JSON/SSE 与 TUI。Embedding 真实离线验证需配置 `KAMA_TEST_E5_MODEL_PATH`。测试数量和实测结果以运行输出为准；机制测试不代表真实代码修复成功率或 Prompt Cache 收益。
 
 真实 Docker 用例要求引擎运行且开发镜像已经构建，缺少前置条件会明确跳过。可单独运行 `uv run pytest tests/integration/test_docker_sandbox.py -q`；其中包含少量公开 Python/npm 依赖下载，不调用模型 API。
 

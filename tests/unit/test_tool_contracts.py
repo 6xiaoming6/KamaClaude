@@ -20,6 +20,7 @@ from kama_claude.core.tools.builtin import (
 )
 from kama_claude.core.tools.builtin.read_file import ReadFileTool
 from kama_claude.core.tools.builtin.write_file import WriteFileTool
+from kama_claude.core.tools.file_mutation import PreparedFileMutation
 from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
 
@@ -113,11 +114,13 @@ async def test_late_write_failure_remains_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception,
 ) -> None:
     # 模拟操作已发生但结果丢失
-    async def write_then_fail(self: WriteFileTool, params: dict, path: Path) -> ToolResult:
-        path.write_text("already changed", encoding="utf-8")
+    async def write_then_fail(
+        self: WriteFileTool, params: dict[str, object], prepared: PreparedFileMutation,
+    ) -> ToolResult:
+        prepared.path.write_text("already changed", encoding="utf-8")
         raise error
 
-    monkeypatch.setattr(WriteFileTool, "_invoke_path", write_then_fail)
+    monkeypatch.setattr(WriteFileTool, "commit_mutation", write_then_fail)
     result = await execute(WriteFileTool(tmp_path), {"path": "file.txt", "content": "x"})
     assert result.is_error and result.outcome_unknown
     assert (tmp_path / "file.txt").read_text(encoding="utf-8") == "already changed"

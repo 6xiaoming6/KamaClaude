@@ -81,7 +81,7 @@ async def test_run_reuses_container_and_closes_idempotently(tmp_path: Path) -> N
     assert (await executor.execute("echo never", 5)).error_type == "configuration_error"
 
 
-# 功能：验证挂载、非 root、只读根目录、资源和默认联网参数实际传给 Docker。
+# 功能：验证挂载、非 root、只读根目录、资源和默认断网参数实际传给 Docker。
 # 设计：包含空格和逗号的路径，按 Docker 的 CSV 挂载格式解析并核对凭据遮蔽。
 async def test_container_parameters_and_secret_masks(tmp_path: Path) -> None:
     root = tmp_path / "work, space"
@@ -93,7 +93,7 @@ async def test_container_parameters_and_secret_masks(tmp_path: Path) -> None:
     try:
         assert not (await executor.execute("true", 5)).error
         args = next(args for args in cli.calls if args[0] == "create")
-        assert args[args.index("--network") + 1] == "bridge"
+        assert args[args.index("--network") + 1] == "none"
         assert args[args.index("--user") + 1].split(":")[0] != "0"
         for flag, value in (("--memory", "2048m"), ("--memory-swap", "2048m"),
                             ("--pids-limit", "128"), ("--cap-drop", "ALL")):

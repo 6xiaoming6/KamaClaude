@@ -360,6 +360,7 @@ class ConversationView(VerticalScroll):
                 "recent_context_too_large": "必须保留的近期原文过大",
                 "summary_input_too_large": "完整摘要请求超出输入预算",
                 "summary_request_failed": "摘要请求失败",
+                "overflow_archive_failed": "应急摘要的旧工具输出无法归档",
                 "summary_incomplete": "摘要输出未完整结束",
                 "empty_summary": "摘要为空",
                 "summary_too_large": "摘要超过长度上限",

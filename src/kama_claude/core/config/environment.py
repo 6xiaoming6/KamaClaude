@@ -212,37 +212,6 @@ def _apply_compaction(config: KamaConfig) -> None:
                 f"Config error: KAMA_COMPACT_THRESHOLD must be a number, got: {compact_threshold!r}"
             )
 
-    compact_tool_limit = os.environ.get("KAMA_COMPACT_TOOL_LIMIT")
-    if compact_tool_limit is not None:
-        try:
-            compact_tool_limit_val = int(compact_tool_limit)
-            if compact_tool_limit_val <= 0:
-                raise SystemExit(
-                    "Config error: KAMA_COMPACT_TOOL_LIMIT must be a positive integer, "
-                    f"got: {compact_tool_limit!r}"
-                )
-            config.compaction.tool_result_limit = compact_tool_limit_val
-        except ValueError:
-            raise SystemExit(
-                "Config error: KAMA_COMPACT_TOOL_LIMIT must be an integer, "
-                f"got: {compact_tool_limit!r}"
-            )
-
-    compact_tool_keep = os.environ.get("KAMA_COMPACT_TOOL_KEEP")
-    if compact_tool_keep is not None:
-        try:
-            compact_tool_keep_val = int(compact_tool_keep)
-            if compact_tool_keep_val <= 0:
-                raise SystemExit(
-                    "Config error: KAMA_COMPACT_TOOL_KEEP must be a positive integer, "
-                    f"got: {compact_tool_keep!r}"
-                )
-            config.compaction.tool_result_keep = compact_tool_keep_val
-        except ValueError:
-            raise SystemExit(
-                "Config error: KAMA_COMPACT_TOOL_KEEP must be an integer, "
-                f"got: {compact_tool_keep!r}"
-            )
     for suffix, key in {
         "WINDOW_TOKENS": "context_window_tokens",
         "KEEP_TURNS": "keep_recent_turns",

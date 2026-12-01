@@ -7,14 +7,16 @@ from pydantic import Field
 
 from kama_claude.core.tools.base import FileTool, ToolParams, ToolResult
 from kama_claude.core.tools.errors import ToolError
-from kama_claude.core.tools.files import MAX_OUTPUT_BYTES, ReadBudget, text_lines
+from kama_claude.core.tools.files import MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ReadBudget, text_lines
 from kama_claude.core.tools.images import is_image, read_image
 
 
 class ReadFileParams(ToolParams):
     path: str = Field(description="UTF-8 text file or local PNG/JPEG/WebP/GIF image.")
     start_line: int = Field(default=1, ge=1, description="First line to read, numbered from 1.")
-    max_lines: int = Field(default=200, ge=1, le=2000, description="Maximum source lines per page.")
+    max_lines: int = Field(
+        default=200, ge=1, le=MAX_OUTPUT_LINES, description="Maximum source lines per page.",
+    )
 
 
 class ReadFileTool(FileTool):
@@ -57,6 +59,7 @@ class ReadFileTool(FileTool):
         overhead = len(str(path).encode("utf-8")) + 1024
         if overhead >= MAX_OUTPUT_BYTES:
             raise ToolError("file path exceeds the output metadata budget", "resource_limit")
+        page_limit = min(params.max_lines, MAX_OUTPUT_LINES - 4)  # 文件位置、范围、游标和提示。
         rows: list[str] = []
         size = 0
         next_line: int | None = None
@@ -66,7 +69,7 @@ class ReadFileTool(FileTool):
                 continue
             row = f"{line.number} | {line.text}" + (" … [line truncated]" if line.shortened else "")
             row_size = len(row.encode("utf-8")) + 1
-            if len(rows) >= params.max_lines or size + row_size > MAX_OUTPUT_BYTES - overhead:
+            if len(rows) >= page_limit or size + row_size > MAX_OUTPUT_BYTES - overhead:
                 next_line = line.number
                 break
             rows.append(row)

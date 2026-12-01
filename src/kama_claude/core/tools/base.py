@@ -24,7 +24,7 @@ class ToolResult:
     # 发现工具的结构化引用；content 继续用于日志、事件和界面展示。
     tool_references: list[str] = field(default_factory=list)
     ends_run: bool = False  # 结束控制信号，只有后端工具能产生，不来自模型输入。
-    preserve_in_context: bool = False  # 独立限长的结构化结果或流程说明，不再裁成头尾预览。
+    preserve_in_context: bool = False  # 由工具自行限制长度的结构化结果或完整流程说明。
     # 子任务交接的内部凭据，不从模型参数或展示文案推断，不传入 Provider 消息。
     collected_subagents: list[str] = field(default_factory=list)
     # 冻结实际图像，不在恢复时重读路径。

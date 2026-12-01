@@ -132,6 +132,17 @@ async def test_search_limits_and_binary_skip(tmp_path: Path) -> None:
     assert result["skipped_files"] == 1
 
 
+async def test_read_file_full_page_reserves_room_for_next_line(tmp_path: Path) -> None:
+    from kama_claude.core.compact.output import ToolOutputPreparer
+    from kama_claude.core.tools.files import MAX_OUTPUT_LINES
+
+    (tmp_path / "many.txt").write_text("x\n" * (MAX_OUTPUT_LINES + 10), encoding="utf-8")
+    result = await ReadFileTool(tmp_path).invoke({"path": "many.txt", "max_lines": MAX_OUTPUT_LINES})
+    assert len(result.content.splitlines()) == MAX_OUTPUT_LINES
+    assert f"next_start_line: {MAX_OUTPUT_LINES - 3}" in result.content
+    assert ToolOutputPreparer(None).prepare("read", result) == result.content
+
+
 # 功能：验证链接既不被搜索读取，也不递归扩大批准目录范围
 # 设计：Windows 实际创建 junction，外部文件只含独特关键词，防止测试误命中
 async def test_search_does_not_follow_links(tmp_path: Path) -> None:

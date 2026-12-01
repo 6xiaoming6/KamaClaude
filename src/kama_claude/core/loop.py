@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from kama_claude.core.bus.events import (
     StepFinishedEvent,
@@ -17,6 +17,7 @@ from kama_claude.core.context import ExecutionContext, RunStopRequested
 from kama_claude.core.discovery.exposure import callable_names
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import LLMProvider
+from kama_claude.core.llm.errors import ContextWindowExceeded
 from kama_claude.core.llm.types import LlmResponse
 from kama_claude.core.run_budget import BudgetExceeded, RunBudget, publish_budget
 from kama_claude.core.tools.batch import ToolBatchExecutor
@@ -79,7 +80,7 @@ class AgentLoop:
             self._save_checkpoint()
         except (BudgetExceeded, TimeoutError) as exc:
             reason = str(exc) if isinstance(exc, BudgetExceeded) else "run_time_budget_exceeded"
-            self._tools.stop_for_budget(reason)
+            self._tools.stop(reason)
             await publish_budget(self._bus, self._budget, reason=reason)
         finally:
             # 正常取消也结算最后一段等待时间，由 Runner 原有收尾保存
@@ -121,38 +122,57 @@ class AgentLoop:
         context.check_stop()  # 摘要请求完成后也先停下，不能再发普通模型请求。
         # 规则 system 冻结；自动记忆由统一请求投影注入。
         system = run.system_prompt or system
-        exposed = callable_names(run, context.messages) if run.schemas_frozen else {
-            str(schema["name"]) for schema in schemas
-        }
         try:
-            response = await self._provider.chat(
-                messages=assemble_messages(run, context.messages),
-                tool_schemas=schemas,
-                bus=self._bus,
-                run_id=run.run_id,
-                step=run.step,
-                system=system,
-                max_output_tokens=self._context_manager.config.output_reserve_tokens,
-            )
-        except (BudgetExceeded, CheckpointError):
+            response = await self._request_model(system, schemas)
+        except (BudgetExceeded, CheckpointError, RunStopRequested):
             raise
         except asyncio.CancelledError:
             if self._persistence is None:
                 context.mark_failed("cancelled")
             raise
-        except Exception:
+        except Exception as exc:
             log.exception("LLM call failed run_id=%s step=%d", run.run_id, run.step)
+            reason = (
+                "context_window_exceeded" if isinstance(exc, ContextWindowExceeded) else "llm_error"
+            )
             if self._persistence is not None:
-                context.mark_interrupted("llm_error")
+                context.mark_interrupted(reason)
             else:
-                context.mark_failed("llm_error")
+                context.mark_failed(reason)
             self._save_checkpoint()
             return False
         # 保存放在模型异常捕获之外，磁盘错误必须直接上抛
+        exposed = callable_names(run, context.messages) if run.schemas_frozen else {
+            str(schema["name"]) for schema in schemas
+        }
         self._record_response(response, exposed)
         if run.max_total_tokens and run.actual_tokens + run.estimated_tokens > run.max_total_tokens:
             raise BudgetExceeded("run_token_budget_exceeded")
         return True
+
+    # 只重建当前模型请求，检查点记录已用掉的机会，工具批次尚未开始。
+    async def _request_model(self, system: str, schemas: list[dict[str, Any]]) -> LlmResponse:
+        context, run = self._context, self._context.run
+        while True:
+            try:
+                return await self._provider.chat(
+                    messages=assemble_messages(run, context.messages),
+                    tool_schemas=schemas, bus=self._bus, run_id=run.run_id, step=run.step,
+                    system=system,
+                    max_output_tokens=self._context_manager.config.output_reserve_tokens,
+                )
+            except ContextWindowExceeded as exc:
+                if (
+                    not exc.recoverable or run.overflow_recovery_step == run.step
+                    or not self._context_manager.config.auto_threshold
+                ):
+                    raise
+                context.check_stop()
+                run.overflow_recovery_step = run.step
+                self._save_checkpoint()
+                if not await self._context_manager.prepare(system, schemas, overflow=True):
+                    raise
+                context.check_stop()
 
     # 保存完整模型消息与工具批次，并根据停止原因设置下一阶段
     def _record_response(self, response: LlmResponse, exposed: set[str]) -> None:

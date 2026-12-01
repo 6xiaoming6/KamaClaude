@@ -12,6 +12,7 @@ from kama_claude.core.compact.estimator import TokenEstimator
 from kama_claude.core.config import CompactionConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import LLMProvider
+from kama_claude.core.llm.errors import ContextWindowExceeded, is_context_window_error
 from kama_claude.core.llm.images import supports_images, validate_images
 from kama_claude.core.llm.types import LlmResponse
 from kama_claude.core.run_budget import RunBudget, publish_budget
@@ -93,8 +94,10 @@ class ManagedProvider:
         request_schemas = deepcopy(tool_schemas)
         trigger = self._config.trigger_tokens
         estimate = counter.request(system or "", messages, tool_schemas)
+        streamed = False
         # 事件只转发观察信息，Usage 比例使用配置的窗口而不是模型名猜测
         async def forward(event: BaseModel) -> None:
+            nonlocal streamed
             if getattr(event, "type", "") == "llm.usage":
                 raw = event.model_dump()
                 total = raw.get("total_input_tokens")
@@ -105,6 +108,7 @@ class ManagedProvider:
                     "context_window_tokens": self._config.context_window_tokens,
                 })
             elif getattr(event, "type", "") == "llm.token":
+                streamed = True
                 # 复用原有流式事件携带展示元数据，不增加每个片段的额外通知。
                 event = event.model_copy(update={
                     "input_tokens_estimate": estimate,
@@ -137,6 +141,11 @@ class ManagedProvider:
                 raise
             except Exception as exc:
                 self._save()
+                if is_context_window_error(exc):
+                    recoverable = not streamed and (
+                        not isinstance(exc, ContextWindowExceeded) or exc.recoverable
+                    )
+                    raise ContextWindowExceeded(recoverable=recoverable) from exc
                 if isinstance(exc, TimeoutError) and self._budget is not None:
                     self._budget.check()
                 if attempt == 2 or not _retryable(exc):

@@ -64,13 +64,12 @@ from kama_claude.core.session.store import SessionStore
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
 from kama_claude.core.trace.record import TraceRecord
 from kama_claude.core.trace.writer import TraceWriter
-from kama_claude.core.transport.framing import encode_frame
+from kama_claude.core.transport.framing import encode_message
 from kama_claude.core.transport.ipc_broadcaster import IpcEventBroadcaster
 from kama_claude.core.transport.sender import ConnectionSender
 from kama_claude.core.transport.socket_server import (
     SocketServer,
     get_connection_sender,
-    get_connection_writer,
 )
 
 logger = logging.getLogger(__name__)
@@ -168,11 +167,11 @@ class CoreApp:
         assert self._sessions is not None and self._broadcaster is not None
         cmd = SessionOpenCommand.model_validate(params)
         result = await self._sessions.open(cmd.session_id)
-        writer = get_connection_writer()
-        self._broadcaster.unsubscribe(writer)
+        sender = get_connection_sender()
+        self._broadcaster.unsubscribe(sender)
         if result["run"]:
             self._broadcaster.bind_run(result["run"]["run_id"], cmd.session_id)
-        self._broadcaster.subscribe(get_connection_sender(), ["*"], f"session:{cmd.session_id}")
+        self._broadcaster.subscribe(sender, ["*"], f"session:{cmd.session_id}")
         result["event_seq"] = self._broadcaster.sequence(cmd.session_id)
         return SessionOpenResult(**result)
 
@@ -296,7 +295,7 @@ class CoreApp:
                 continue
             envelope = EventPushEnvelope(event=event)
             # 回放可以等待写出，避免快速灌满健康连接的队列。
-            await sender.send(encode_frame(envelope))
+            await sender.send(encode_message(envelope))
             count += 1
         return count
 

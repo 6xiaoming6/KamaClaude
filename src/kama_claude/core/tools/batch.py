@@ -10,7 +10,6 @@ from pydantic import ValidationError
 
 from kama_claude.core.checkpoint.checkpoint import ToolCheckpoint
 from kama_claude.core.compact.output import ToolOutputPreparer
-from kama_claude.core.config import CompactionConfig
 from kama_claude.core.context import ExecutionContext, RunStopRequested
 from kama_claude.core.discovery.exposure import callable_names, request_schemas
 from kama_claude.core.events.bus import EventBus
@@ -18,6 +17,7 @@ from kama_claude.core.llm.types import ToolCallBlock
 from kama_claude.core.progress import ProgressGuard
 from kama_claude.core.run_budget import BudgetExceeded, RunBudget
 from kama_claude.core.tools.base import FileTool, ToolResult
+from kama_claude.core.tools.file_mutation import FILE_RECOVERY_CONFLICT
 from kama_claude.core.tools.invocation import invoke_tool, publish_tool_result
 from kama_claude.core.tools.output import append_tool_warning
 from kama_claude.core.tools.registry import ToolRegistry
@@ -54,7 +54,7 @@ class ToolBatchExecutor:
         self._persistence = persistence
         self._session_id = session_id
         self._subagents = subagents
-        self._outputs = output_preparer or ToolOutputPreparer(CompactionConfig(), None)
+        self._outputs = output_preparer or ToolOutputPreparer(None)
         self._progress = ProgressGuard(context.run)
         self._parallel_limit = parallel_limit
 
@@ -201,7 +201,7 @@ class ToolBatchExecutor:
             result = await invoke_tool(
                 self.registry, call, self._bus, run.run_id,
                 permission_manager=self._permission_manager, session_id=self._session_id,
-                workspace=Path(run.workspace), checkpoint_hook=save_phase,
+                workspace=Path(run.workspace), checkpoint_hook=save_phase, tool_checkpoint=tool,
                 notify_result=False, allow_prompt=allow_prompt,
             )
         return result, int((time.monotonic() - started_at) * 1000), max(
@@ -231,7 +231,11 @@ class ToolBatchExecutor:
                 tool.output_prepared = True
         if self._subagents is not None:
             self._subagents.record_result(result)
-        self._save_checkpoint()
+        if result.error_type == FILE_RECOVERY_CONFLICT:
+            tool.output_prepared = True
+            self.stop(FILE_RECOVERY_CONFLICT, error_type="conflict")
+        else:
+            self._save_checkpoint()
         if tool.status == "completed":
             if not self._finish_completed() or not self._prepare_output(tool):
                 return
@@ -326,8 +330,8 @@ class ToolBatchExecutor:
         run.phase = "ready" if not context.is_done() else "finished"
         self._save_checkpoint()
 
-    # 预算终止补齐未执行调用；执行结果未知时保留现场，仍由用户确认
-    def stop_for_budget(self, reason: str) -> None:
+    # 无法继续时补齐未执行调用；其他工具副作用未知时保留确认入口。
+    def stop(self, reason: str, *, error_type: str = "budget") -> None:
         context = self._context
         run = context.run
         if any(tool.status in ("executing", "unknown") for tool in run.tools):
@@ -342,7 +346,7 @@ class ToolBatchExecutor:
                 result = ToolResult(
                     content=f"Tool not executed: {reason}",
                     is_error=True,
-                    error_type="budget",
+                    error_type=error_type,
                 )
                 tool.result = asdict(result)
                 tool.status = "completed"

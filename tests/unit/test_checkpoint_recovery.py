@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from kama_claude.core.bus.envelope import HandlerError
-from kama_claude.core.checkpoint.checkpoint import CheckpointError
+from kama_claude.core.checkpoint.checkpoint import CheckpointError, ToolCheckpoint
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
@@ -21,8 +21,11 @@ from kama_claude.core.permissions.policy import PermissionDecision, ToolPolicy
 from kama_claude.core.runner import AgentRunner
 from kama_claude.core.session.manager import SessionManager
 from kama_claude.core.session.store import SessionStore
+from kama_claude.core.tools import file_mutation
 from kama_claude.core.tools.base import BaseTool, ToolResult
+from kama_claude.core.tools.builtin.edit_file import EditFileTool
 from kama_claude.core.tools.builtin.finish import FinishTool
+from kama_claude.core.tools.builtin.write_file import WriteFileTool
 from kama_claude.core.tools.registry import ToolRegistry
 from tests.unit.completion_support import submit_response
 
@@ -78,7 +81,7 @@ class Provider:
 def manager(
     store: SessionStore,
     provider: Provider,
-    tools: list[ProbeTool],
+    tools: list[BaseTool],
     bus: EventBus | None = None,
     permissions: PermissionManager | None = None,
 ) -> SessionManager:
@@ -182,8 +185,8 @@ async def test_unknown_side_effect_requires_decision(tmp_path: Path) -> None:
 # 设计：第一次在副作用后中断，第二次禁用故障，断言额外执行来自明确的 retry_tool
 async def test_explicit_retry_of_unknown_tool(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)
-    tool = ProbeTool("a", crash=True)
-    provider = Provider([tool_response("a"), LlmResponse("end_turn", text="done")])
+    tool = ProbeTool("bash", crash=True)
+    provider = Provider([tool_response("bash"), LlmResponse("end_turn", text="done")])
     mgr = manager(store, provider, [tool])
     session = await mgr.create("chat")
     with pytest.raises(Crash):
@@ -191,11 +194,128 @@ async def test_explicit_retry_of_unknown_tool(tmp_path: Path) -> None:
     tool.crash = False
     restored = manager(store, provider, [tool])
     opened = await restored.open(session.id)
+    assert opened["run"]["tools"][0]["status"] == "unknown"
+    with pytest.raises(HandlerError, match="outcome unknown"):
+        await restored.resume(session.id, opened["revision"], "continue")
     await restored.resume(session.id, opened["revision"], "retry_tool")
     await finish(restored, session.id)
     cp = store.checkpoints.load(session.id)
     assert tool.calls == 2 and cp.run.status == "success"
     assert cp.run.decisions[-1]["action"] == "retry_tool"
+
+
+# 功能：重启后自动核对两种文件工具的写入，复用原批准，冲突立即终止。
+# 设计：覆盖缺失与已有目标，在提交前后注入硬中断，沿真实会话链路验证。
+@pytest.mark.parametrize("mode", ["overwrite", "append", "create", "edit"])
+@pytest.mark.parametrize("disk_state", ["applied", "original", "conflict", "denied"])
+async def test_resume_file_mutation_from_saved_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk_state: str, mode: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = SessionStore(tmp_path / "sessions")
+    target = tmp_path / "log.txt"
+    if mode != "create":
+        target.write_bytes(b"before\n")
+    writer: BaseTool = EditFileTool(tmp_path) if mode == "edit" else WriteFileTool(tmp_path)
+    params = (
+        {"path": target.name, "old_text": "before\n", "new_text": "after\n"} if mode == "edit"
+        else {"path": target.name, "content": "after\n", "mode": mode}
+    )
+    call = ToolCallBlock("write-id", writer.name, params)
+    provider = Provider([
+        LlmResponse("tool_use", tool_calls=[call]),
+        LlmResponse("end_turn", text="done"),
+    ])
+    bus = EventBus()
+    permissions = PermissionManager()
+
+    # 首次操作通过一次批准，模拟 Core 重启后这份内存审批消失。
+    async def approve_first(event: Any) -> None:
+        if event.type == "permission.requested":
+            permissions.respond(event.request_id, "allow_once", session_id=event.session_id,
+                                run_id=event.run_id)
+
+    bus.subscribe(approve_first)
+    mgr = manager(store, provider, [writer], bus=bus, permissions=permissions)
+    session = await mgr.create("chat")
+    original_write = file_mutation.atomic_write
+
+    # 在文件提交入口核验磁盘上的执行意图，再模拟中断。
+    def crash_at_write(path: Path, data: bytes, **kwargs: Any) -> None:
+        saved = store.checkpoints.load(session.id).run.tools[0]
+        assert saved.status == "executing" and saved.file_intent is not None
+        assert (saved.file_intent.before_hash is None) == (mode == "create")
+        if disk_state == "applied":
+            original_write(path, data, **kwargs)
+        elif disk_state == "conflict":
+            path.write_bytes(b"user edit\n")
+        raise Crash()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(file_mutation, "atomic_write", crash_at_write)
+        with pytest.raises(Crash):
+            await mgr.send_message(session.id, "write")
+
+    resumed_bus = EventBus()
+    requested = []
+    policy = PermissionDecision.DENY if disk_state == "denied" else PermissionDecision.ASK
+    resumed_permissions = PermissionManager({writer.name: ToolPolicy(default=policy)})
+
+    # 有误弹审批时立即记录并拒绝，以确定性失败代替超时。
+    async def observe_resume(event: Any) -> None:
+        if event.type == "permission.requested":
+            requested.append(event.request_id)
+            resumed_permissions.respond(event.request_id, "deny_once", session_id=event.session_id,
+                                        run_id=event.run_id)
+
+    resumed_bus.subscribe(observe_resume)
+    restored = manager(store, provider, [writer], bus=resumed_bus, permissions=resumed_permissions)
+    opened = await restored.open(session.id)
+    assert opened["run"]["tools"][0]["status"] == "pending"
+
+    writes = []
+
+    # 记录实际提交次数，覆盖整文件重复写入时字节恒等的情况。
+    def observe_write(path: Path, data: bytes, **kwargs: Any) -> None:
+        writes.append(path)
+        original_write(path, data, **kwargs)
+
+    monkeypatch.setattr(file_mutation, "atomic_write", observe_write)
+    await restored.resume(session.id, opened["revision"], "continue")
+    await finish(restored, session.id)
+    assert requested == []
+    assert writes == ([target.resolve()] if disk_state == "original" else [])
+    final = store.checkpoints.load(session.id)
+    if disk_state in ("conflict", "denied"):
+        assert final.run.status == "failed" and final.run.reason == "file_recovery_conflict"
+        assert final.run.tools[0].status == "completed"
+        assert final.run.tools[0].result["is_error"]
+        if disk_state == "conflict":
+            assert target.read_bytes() == b"user edit\n"
+        elif mode == "create":
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == b"before\n"
+        assert len(provider.calls) == 1
+    else:
+        assert final.run.status == "success"
+        assert target.read_bytes() == (b"before\nafter\n" if mode == "append" else b"after\n")
+        outcomes = [block for row in store.read_history(session.id)
+                    if isinstance(row["content"], list)
+                    for block in row["content"] if block.get("tool_use_id") == call.id]
+        assert len(outcomes) == 1
+
+
+# 功能：旧版追加检查点可以继续使用原先记录的写入证据。
+# 设计：从旧字段构建一个工具快照，再验证新序列化字段接收同一内容。
+def test_legacy_append_intent_loads_as_file_intent() -> None:
+    intent = {"path": "/test.txt", "before_hash": "a" * 64, "after_hash": "b" * 64}
+    loaded = ToolCheckpoint.model_validate({
+        "id": "old", "name": "write_file",
+        "input": {"path": "test.txt", "content": "abc", "mode": "append"},
+        "append_intent": intent,
+    })
+    assert loaded.model_dump()["file_intent"] == intent
 
 
 # 功能：验证模型调用中断后重用相同 Step，不追加重复用户目标

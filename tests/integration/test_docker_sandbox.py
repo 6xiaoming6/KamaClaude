@@ -7,13 +7,22 @@ import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from kama_claude.core.bus.events import PermissionRequestedEvent
 from kama_claude.core.config import ExecutionConfig
+from kama_claude.core.events.bus import EventBus
 from kama_claude.core.execution.docker import DockerCommandExecutor
 from kama_claude.core.execution.owner import LABEL, SandboxOwner, cleanup_orphans
+from kama_claude.core.llm.types import ToolCallBlock
+from kama_claude.core.permissions.manager import PermissionManager
+from kama_claude.core.permissions.mode import PermissionMode
 from kama_claude.core.session.store import SessionStore
+from kama_claude.core.tools.builtin.bash import BashTool
+from kama_claude.core.tools.invocation import invoke_tool
+from kama_claude.core.tools.registry import ToolRegistry
 from tests.integration.test_s8_recovery import close, connect, wait_status
 
 IMAGE = "kamaclaude-sandbox:py312-node24"
@@ -72,7 +81,7 @@ print(json.dumps(dict(uid=os.getuid(), env=Path('.env').read_text(), local=Path(
         assert not result.error and result.returncode == 0, result
         inspect = json.loads(await executor.cli.checked("inspect", executor.name))[0]
         settings = inspect["HostConfig"]
-        assert settings["ReadonlyRootfs"] and settings["NetworkMode"] == "bridge"
+        assert settings["ReadonlyRootfs"] and settings["NetworkMode"] == "none"
         assert settings["Memory"] == settings["MemorySwap"] == 2048 * 1024**2
         assert settings["NanoCpus"] == 2_000_000_000 and settings["PidsLimit"] == 128
         assert settings["CapDrop"] == ["ALL"] and not settings["Privileged"]
@@ -84,23 +93,94 @@ print(json.dumps(dict(uid=os.getuid(), env=Path('.env').read_text(), local=Path(
     assert (await executor.cli.call("inspect", executor.name, timeout=5)).returncode != 0
 
 
-# 功能：验证真实联网可安装 Python 和 npm 依赖，安装结果在后续调用中仍可使用。
-# 设计：只下载小型公开依赖到容器可写目录，不访问模型服务或传输项目代码。
+# 功能：验证默认没有外部网络，获批后同容器联网安装依赖并保留原有文件。
+# 设计：检查真实路由和容器 ID，再下载小型公开依赖，不调用模型服务。
 async def test_real_network_and_user_dependencies(tmp_path: Path) -> None:
     executor = DockerCommandExecutor(tmp_path, ExecutionConfig())
     try:
         result = await executor.execute(
-            "python -m pip install --disable-pip-version-check --retries 0 --timeout 10 colorama==0.4.6 "
-            "&& npm install --prefix /home/kama/node-test --ignore-scripts --no-audit --no-fund "
-            "--fetch-retries=0 --fetch-timeout=10000 is-number@7.0.0", 60,
+            "echo offline > /tmp/before-network; python -c " + shlex.quote(
+                "import json, socket; from pathlib import Path; "
+                "print(json.dumps({'interfaces': socket.if_nameindex(), "
+                "'routes': Path('/proc/net/route').read_text()}))"
+            ), 10,
         )
         assert not result.error and result.returncode == 0, result
+        data = json.loads(result.output)
+        assert [interface[1] for interface in data["interfaces"]] == ["lo"]
+        assert len(data["routes"].splitlines()) == 1
+        before = await executor.cli.checked("inspect", "--format", "{{.Id}}", executor.name)
         result = await executor.execute(
+            "python -m pip install --disable-pip-version-check --retries 0 --timeout 10 colorama==0.4.6 "
+            "&& npm install --prefix /home/kama/node-test --ignore-scripts --no-audit --no-fund "
+            "--fetch-retries=0 --fetch-timeout=10000 is-number@7.0.0", 60, network_approved=True,
+        )
+        assert not result.error and result.returncode == 0, result
+        assert executor.network_enabled
+        assert await executor.cli.checked("inspect", "--format", "{{.Id}}", executor.name) == before
+        result = await executor.execute(
+            "test -f /tmp/before-network && "
             "python -c 'import colorama; assert colorama.__version__ == \"0.4.6\"' "
             "&& node -e 'if (!require(\"/home/kama/node-test/node_modules/is-number\")(42)) process.exit(1)'",
             10,
         )
         assert not result.error and result.returncode == 0, result
+    finally:
+        assert await executor.aclose()
+
+
+@pytest.mark.parametrize("decision", ["allow_once", "deny_once"])
+# 功能：真实容器在 full 模式仍要求独立联网审批，拒绝不执行，批准后仅当前容器联网。
+# 设计：真实工具调用和审批 Future 配合 Docker 网络检查，不使用模型或替换执行器。
+async def test_real_network_permission_in_full_mode(tmp_path: Path, decision: str) -> None:
+    executor = DockerCommandExecutor(tmp_path, ExecutionConfig())
+    registry, bus, permissions = ToolRegistry(), EventBus(), PermissionManager()
+    registry.register(BashTool(tmp_path, executor=executor))
+    permissions.set_mode("network-session", PermissionMode.FULL)
+    requests = []
+
+    # 模拟前端回答，只处理联网申请，普通命令应由 full 模式自动放行。
+    async def respond(event: Any) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            assert event.permission_kind == "network"
+            assert event.allowed_decisions == ["allow_once", "deny_once"]
+            requests.append(event)
+            permissions.respond(event.request_id, decision,
+                                session_id=event.session_id, run_id=event.run_id)
+
+    bus.subscribe(respond)
+    params = {"command": "echo executed > /tmp/network-command",
+              "require_network": True, "network_reason": "验证真实容器的独立联网审批"}
+    try:
+        assert not (await executor.execute("echo before > /tmp/preexisting", 10)).error
+        before = await executor.cli.checked("inspect", "--format", "{{.Id}}", executor.name)
+        result = await invoke_tool(
+            registry, ToolCallBlock("network-tool", "bash", params), bus, "network-run",
+            permission_manager=permissions, session_id="network-session",
+        )
+        assert len(requests) == 1 and not permissions.pending_for_session("network-session")
+        networks = json.loads(await executor.cli.checked(
+            "inspect", "--format", "{{json .NetworkSettings.Networks}}", executor.name,
+        ))
+        assert set(networks) == ({"bridge"} if decision == "allow_once" else {"none"})
+        assert await executor.cli.checked("inspect", "--format", "{{.Id}}", executor.name) == before
+        if decision == "allow_once":
+            assert not result.is_error and executor.network_enabled
+            # 同一 Run 再次声明联网无需再询问，也不替换已有容器。
+            again = await invoke_tool(
+                registry, ToolCallBlock("network-again", "bash", params), bus, "network-run",
+                permission_manager=permissions, session_id="network-session",
+            )
+            assert not again.is_error and len(requests) == 1
+        else:
+            assert result.error_type == "permission_denied" and not result.outcome_unknown
+            assert not executor.network_enabled
+        check = await executor.execute(
+            "test -f /tmp/preexisting && "
+            + ("test -f" if decision == "allow_once" else "test ! -f")
+            + " /tmp/network-command", 10,
+        )
+        assert not check.error and check.returncode == 0, check
     finally:
         assert await executor.aclose()
 

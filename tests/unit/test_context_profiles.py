@@ -33,7 +33,6 @@ def test_context_profile_loads(
     assert compact.output_reserve_tokens == compact.summary_max_tokens == output
     assert compact.summary_target_for(window) == 8_192
     assert compact.trigger_tokens < compact.input_limit < window
-    assert compact.tool_result_limit == 32_000 and compact.tool_result_keep == 24_000
     assert int(window * config.memory.global_auto_ratio) == 524
     assert int(window * config.memory.project_index_ratio) == 1_048
     assert config.tool_search.schema_budget(window) == 10_485

@@ -13,7 +13,7 @@ async def test_startup_exited_process_reports_status_and_stderr(tmp_path, monkey
     stderr.write_text("controlled startup failure", encoding="utf-8")
     process = SimpleNamespace(pid=123, poll=lambda: 7)
     connect = AsyncMock()
-    monkeypatch.setattr("tests.conftest.asyncio.open_connection", connect)
+    monkeypatch.setattr("tests.conftest._ping_check", connect)
     with pytest.raises(pytest.fail.Exception) as failure:
         await _wait_for_daemon(process, 7437, stderr)
     assert "exit_code=7" in str(failure.value)

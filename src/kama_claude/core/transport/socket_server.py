@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -9,6 +10,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
+from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
 
 from kama_claude.core.bus.envelope import (
     INTERNAL_ERROR,
@@ -27,14 +30,18 @@ from kama_claude.core.bus.envelope import (
 from kama_claude.core.checkpoint.checkpoint import CheckpointError
 from kama_claude.core.trace.record import TraceRecord
 from kama_claude.core.trace.writer import TraceWriter
-from kama_claude.core.transport.framing import MAX_LINE_BYTES, FrameTooLargeError, encode_frame
+from kama_claude.core.transport.framing import (
+    MAX_MESSAGE_BYTES,
+    MessageTooLargeError,
+    encode_message,
+)
 from kama_claude.core.transport.ipc_broadcaster import IpcEventBroadcaster
 from kama_claude.core.transport.sender import ConnectionSender
 
 logger = logging.getLogger(__name__)
 type CommandHandler = Callable[[dict[str, Any]], Awaitable[Any]]
 _sender_var: ContextVar[ConnectionSender] = ContextVar("_sender_var")
-_MAX_LINE_BYTES = MAX_LINE_BYTES
+_MAX_MESSAGE_BYTES = MAX_MESSAGE_BYTES
 
 
 def _now() -> str:
@@ -44,10 +51,6 @@ def _now() -> str:
 # handler 只引用已有连接，不能为订阅或回放另外创建发送任务。
 def get_connection_sender() -> ConnectionSender:
     return _sender_var.get()
-
-
-def get_connection_writer() -> asyncio.StreamWriter:
-    return get_connection_sender().writer
 
 
 class SocketServer:
@@ -65,10 +68,10 @@ class SocketServer:
         self._host, self._port = host, port
         self._handlers: dict[str, CommandHandler] = {}
         self._controls: set[str] = set()
-        self._server: asyncio.AbstractServer | None = None
+        self._server: Server | None = None
         self._broadcaster, self._trace = broadcaster, trace
-        self._senders: dict[asyncio.StreamWriter, ConnectionSender] = {}
-        self._requests: dict[asyncio.StreamWriter, dict[asyncio.Task[None], bool]] = {}
+        self._senders: dict[ServerConnection, ConnectionSender] = {}
+        self._requests: dict[ServerConnection, dict[asyncio.Task[None], bool]] = {}
         self._connections: set[asyncio.Task[None]] = set()
         self._max_requests, self._max_controls = max_requests, max_control_requests
         self._global_max_requests = global_max_requests
@@ -85,32 +88,35 @@ class SocketServer:
         else:
             self._controls.discard(method)
 
+    # 直接绑定端口，避免先探测再监听之间的竞争。
     async def start(self) -> str:
-        try:
-            _reader, writer = await asyncio.open_connection(self._host, self._port)
-            writer.close()
-            await writer.wait_closed()
-            raise SystemExit(f"core already running at {self._host}:{self._port}")
-        except (ConnectionRefusedError, OSError):
-            pass
         self._closing = False
-        self._server = await asyncio.start_server(
-            self._handle_connection, host=self._host, port=self._port, limit=_MAX_LINE_BYTES,
-        )
+        try:
+            self._server = await serve(
+                self._handle_connection, host=self._host, port=self._port,
+                origins=[None], compression=None, max_size=_MAX_MESSAGE_BYTES,
+                close_timeout=self._shutdown_timeout,
+            )
+        except OSError as exc:
+            if exc.errno in (errno.EADDRINUSE, 10048):
+                raise SystemExit(
+                    f"Core port is already in use at {self._host}:{self._port}"
+                ) from exc
+            raise
         return f"{self._host}:{self._port}"
 
     # 先关业务接入；已有连接仍能回答审批，直到业务检查点收尾完成。
     def begin_shutdown(self) -> None:
         self._closing = True
         if self._server is not None:
-            self._server.close()
+            self._server.close(close_connections=False)
 
     async def stop(self) -> None:
         async with self._stop_lock:
             self.begin_shutdown()
-            writers = list(self._requests)
+            connections = list(self._requests)
             try:
-                await asyncio.gather(*(self._cancel_requests(writer) for writer in writers))
+                await asyncio.gather(*(self._cancel_requests(conn) for conn in connections))
             finally:
                 try:
                     await asyncio.gather(*(
@@ -124,11 +130,11 @@ class SocketServer:
                             async with asyncio.timeout(self._shutdown_timeout):
                                 await self._server.wait_closed()
                         except TimeoutError:
-                            logger.warning("TCP server close timed out")
+                            logger.warning("WebSocket server close timed out")
 
     # 只取消 RPC 等待；SessionManager 持有并 shield 的业务 Run 不属于此集合。
-    async def _cancel_requests(self, writer: asyncio.StreamWriter) -> None:
-        tasks = set(self._requests.get(writer, {}))
+    async def _cancel_requests(self, connection: ServerConnection) -> None:
+        tasks = set(self._requests.get(connection, {}))
         for task in tasks:
             task.cancel()
         await self._wait_tasks(tasks, "request cancellation")
@@ -142,11 +148,10 @@ class SocketServer:
             for task in pending:
                 task.cancel()
 
-    async def _handle_connection(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-    ) -> None:
+    # 每个 WebSocket 连接拥有自己的请求登记和发送队列。
+    async def _handle_connection(self, connection: ServerConnection) -> None:
         if self._closing:
-            writer.close()
+            await connection.close(code=1001)
             return
         owner = asyncio.current_task()
         if owner is not None:
@@ -154,68 +159,62 @@ class SocketServer:
 
         def failed() -> None:
             if self._broadcaster is not None:
-                self._broadcaster.unsubscribe(writer)
+                self._broadcaster.unsubscribe(sender)
 
-        sender = ConnectionSender(writer, drain_timeout=self._send_timeout, on_failure=failed)
-        self._senders[writer] = sender
-        self._requests[writer] = {}
+        sender = ConnectionSender(connection, send_timeout=self._send_timeout, on_failure=failed)
+        self._senders[connection] = sender
+        self._requests[connection] = {}
         try:
-            await self._read_loop(reader, writer)
-        except ConnectionError as exc:
+            await self._read_loop(connection)
+        except (ConnectionClosed, ConnectionError) as exc:
             logger.debug("client connection lost: %s", exc)
         finally:
             failed()
             try:
-                await self._cancel_requests(writer)
+                await self._cancel_requests(connection)
             finally:
                 try:
                     await sender.close(self._shutdown_timeout)
                 finally:
-                    try:
-                        async with asyncio.timeout(self._shutdown_timeout):
-                            await writer.wait_closed()
-                    except (OSError, TimeoutError):
-                        pass
-                    self._senders.pop(writer, None)
+                    self._senders.pop(connection, None)
                     # 不配合取消的请求仍保留登记，直到真正结束后释放全局额度。
-                    if not self._requests.get(writer):
-                        self._requests.pop(writer, None)
+                    if not self._requests.get(connection):
+                        self._requests.pop(connection, None)
                     if owner is not None:
                         self._connections.discard(owner)
 
     # 校验和容量检查在 create_task 前完成，不堆积等待信号量的协程。
-    async def _read_loop(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        sender = self._senders[writer]
-        while not sender.closed:
-            try:
-                line = await reader.readline()
-            except (ValueError, asyncio.LimitOverrunError):
-                await self._send(writer, make_error(None, INVALID_REQUEST, "Request too large"))
+    async def _read_loop(self, connection: ServerConnection) -> None:
+        sender = self._senders[connection]
+        async for message in connection:
+            if sender.closed:
                 return
-            if not line or sender.closed:
+            if isinstance(message, bytes):
+                await connection.close(code=1003, reason="Expected a JSON text message")
                 return
             try:
-                raw: Any = json.loads(line)
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                await self._send(writer, make_error(None, PARSE_ERROR, f"Parse error: {exc}"))
+                raw: Any = json.loads(message)
+            except json.JSONDecodeError as exc:
+                await self._send(connection, make_error(None, PARSE_ERROR, f"Parse error: {exc}"))
                 continue
             try:
                 request = JsonRpcRequest.model_validate(raw)
             except ValidationError as exc:
                 await self._send(
-                    writer, make_error(None, INVALID_REQUEST, "Invalid Request", str(exc)),
+                    connection, make_error(None, INVALID_REQUEST, "Invalid Request", str(exc)),
                 )
                 continue
-            error = self._admit(request, writer)
+            # 在里面申请创建Task处理请求，如果额度满了就返回错误
+            error = self._admit(request, connection)
             if error is not None:
-                await self._send(writer, error)
+                await self._send(connection, error)
 
-    # 单事件循环内同步占位；完成回调复用原连接集合，迟到回调也能释放全局额度。
-    def _admit(self, request: JsonRpcRequest, writer: asyncio.StreamWriter) -> JsonRpcError | None:
+    # 就调用它检查额度、决定是否创建 RPC Task;完成回调复用原连接集合，迟到回调也能释放全局额度。
+    def _admit(self, request: JsonRpcRequest, connection: ServerConnection) -> JsonRpcError | None:
         control = request.method in self._controls
         if self._closing and not control:
             return make_error(request.id, SERVER_SHUTTING_DOWN, "Server shutting down")
-        group = self._requests[writer]
+        group = self._requests[connection]
         local = sum(flag == control for flag in group.values())
         active = self._control_active if control else self._normal_active
         if local >= (self._max_controls if control else self._max_requests) or active >= (
@@ -223,7 +222,7 @@ class SocketServer:
         ):
             return make_error(request.id, SERVER_BUSY, "Server busy")
         task = asyncio.create_task(
-            self._handle_request(request, writer), name=f"rpc:{request.method}",
+            self._handle_request(request, connection), name=f"rpc:{request.method}",
         )
         group[task] = control
         if control:
@@ -238,8 +237,8 @@ class SocketServer:
                     self._control_active -= 1
                 else:
                     self._normal_active -= 1
-            if not group and writer not in self._senders:
-                self._requests.pop(writer, None)
+            if not group and connection not in self._senders:
+                self._requests.pop(connection, None)
             if not completed.cancelled():
                 error = completed.exception()
                 if error is not None:
@@ -248,34 +247,35 @@ class SocketServer:
         task.add_done_callback(done)
         return None
 
-    async def _handle_request(self, request: JsonRpcRequest, writer: asyncio.StreamWriter) -> None:
-        sender = self._senders[writer]
+    # 在 RPC 执行期间暴露该连接已有的发送队列。
+    async def _handle_request(self, request: JsonRpcRequest, connection: ServerConnection) -> None:
+        sender = self._senders[connection]
         if sender.closed:
             return
         token = _sender_var.set(sender)
         try:
-            await self._execute_request(request, writer)
+            await self._execute_request(request, connection)
         finally:
             _sender_var.reset(token)
 
     # handler 的业务异常仍转换为结构化响应；取消与检查点错误保留各自边界。
-    async def _execute_request(self, req: JsonRpcRequest, writer: asyncio.StreamWriter) -> None:
+    async def _execute_request(self, req: JsonRpcRequest, connection: ServerConnection) -> None:
         # 已接收但尚未调度的普通请求，也不能越过关闭接入的边界。
         if self._closing and req.method not in self._controls:
             await self._send(
-                writer, make_error(req.id, SERVER_SHUTTING_DOWN, "Server shutting down"),
+                connection, make_error(req.id, SERVER_SHUTTING_DOWN, "Server shutting down"),
             )
             return
         if self._trace is not None:
             self._trace.emit(TraceRecord(
                 ts=_now(), direction="CLIENT→CORE", layer="ipc", kind="command",
-                client_id=str(writer.get_extra_info("peername", "<unknown>")),
+                client_id=str(connection.remote_address or "<unknown>"),
                 data={"method": req.method, "id": req.id, "params": req.params},
             ))
         handler = self._handlers.get(req.method)
         if handler is None:
             await self._send(
-                writer, make_error(req.id, METHOD_NOT_FOUND, f"Method not found: {req.method}"),
+                connection, make_error(req.id, METHOD_NOT_FOUND, f"Method not found: {req.method}"),
             )
             return
         try:
@@ -292,30 +292,31 @@ class SocketServer:
         else:
             data = result.model_dump() if isinstance(result, BaseModel) else result
             response = JsonRpcSuccess(id=req.id, result=data)
-        await self._send(writer, response)
+        await self._send(connection, response)
 
-    async def _send(self, writer: asyncio.StreamWriter, msg: BaseModel) -> None:
-        sender = self._senders.get(writer)
+    # 超限响应保留 RPC ID，返回小型错误消息让客户端结束等待。
+    async def _send(self, connection: ServerConnection, msg: BaseModel) -> None:
+        sender = self._senders.get(connection)
         if sender is None:
             return
         try:
-            frame = encode_frame(msg, _MAX_LINE_BYTES)
-        except FrameTooLargeError:
+            payload = encode_message(msg, _MAX_MESSAGE_BYTES)
+        except MessageTooLargeError:
             msg = make_error(getattr(msg, "id", None), MESSAGE_TOO_LARGE,
                              "Response too large; read data in smaller pages")
             try:
-                frame = encode_frame(msg, _MAX_LINE_BYTES)
-            except FrameTooLargeError as exc:
+                payload = encode_message(msg, _MAX_MESSAGE_BYTES)
+            except MessageTooLargeError as exc:
                 sender.abort(exc)
                 return
         try:
-            await sender.send(frame)
+            await sender.send(payload)
         except ConnectionError:
             return
         if self._trace is not None:
             self._trace.emit(TraceRecord(
                 ts=_now(), direction="CORE→CLIENT", layer="ipc",
                 kind="error" if isinstance(msg, JsonRpcError) else "response",
-                client_id=str(writer.get_extra_info("peername", "<unknown>")),
+                client_id=str(connection.remote_address or "<unknown>"),
                 data={**msg.model_dump(), "stage": "written"},
             ))

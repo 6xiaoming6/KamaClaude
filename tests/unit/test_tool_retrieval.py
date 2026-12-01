@@ -15,6 +15,7 @@ from kama_claude.core.config import KamaConfig, ToolSearchConfig
 from kama_claude.core.config.environment import apply_env
 from kama_claude.core.config.toml import apply_toml
 from kama_claude.core.discovery import embedding as embedding_module
+from kama_claude.core.discovery import vector_store
 from kama_claude.core.discovery.embedding import LocalE5Embedder
 from kama_claude.core.discovery.model import CatalogTool
 from kama_claude.core.discovery.retrieval import (
@@ -65,15 +66,34 @@ async def test_embedding_cache_invalidation(tmp_path):
     embedding.key = "fake-v2"
     await retriever.search([tool], "task", "缺陷详情", ["issue"])
     assert embedding.encoded == 3
+    assert (await retriever.search([tool], "task", "缺陷详情", ["issue"])).method == "hybrid"
+    assert embedding.encoded == 3
+
+
+# 验证迁移直接复用有效旧向量，损坏或维度不符的缓存只重算一次。
+async def test_migrates_legacy_vectors_without_reencoding_valid_entries(tmp_path):
+    store = CatalogStore(tmp_path / "tools.db")
+    embedder = FakeEmbedder()
+    tools = [record(name) for name in ("valid", "corrupt", "dimension")]
     with sqlite3.connect(store.path) as db:
-        db.execute("UPDATE vectors SET values_json='[NaN]' WHERE model_key='fake-v2'")
-    await retriever.search([tool], "task", "缺陷详情", ["issue"])
-    assert embedding.encoded == 4
+        db.execute("""CREATE TABLE vectors (
+            model_key TEXT, text_hash TEXT, values_json TEXT, PRIMARY KEY(model_key, text_hash)
+        )""")
+        db.executemany("INSERT INTO vectors VALUES (?, ?, ?)", [
+            (embedder.key, tool.search_text_hash, value)
+            for tool, value in zip(tools, ("[2,0,0]", "[NaN]", "[1]"), strict=True)
+        ])
+    first = ToolRetriever(store, ToolSearchConfig(), embedder)
+    assert (await first.search(tools, "task", "issue", ["issue"])).method == "hybrid"
+    assert first.embedding_recomputations == 2
+    restored = ToolRetriever(CatalogStore(store.path), ToolSearchConfig(), embedder)
+    assert (await restored.search(tools, "task", "issue", ["issue"])).method == "hybrid"
+    assert restored.embedding_recomputations == 0
 
 
 # 功能：模型、维度或数据库出错明确降级关键词，不误称混合检索。
 # 设计：注入错误到不同边界，要求仍返回可解释的关键词结果。
-@pytest.mark.parametrize("failure", ["model", "dimension", "database"])
+@pytest.mark.parametrize("failure", ["model", "dimension", "database", "extension"])
 async def test_semantic_failures_fall_back(tmp_path, monkeypatch, failure):
     store = CatalogStore(tmp_path / "tools.db")
     embedding = FakeEmbedder()
@@ -81,8 +101,12 @@ async def test_semantic_failures_fall_back(tmp_path, monkeypatch, failure):
         embedding.fingerprint = Mock(side_effect=RuntimeError("missing model"))
     elif failure == "dimension":
         embedding.documents = Mock(return_value=[[1.0]])
+    elif failure == "extension":
+        monkeypatch.setattr(vector_store, "import_module", Mock(side_effect=ModuleNotFoundError))
     else:
-        monkeypatch.setattr(store, "save_vectors", Mock(side_effect=RuntimeError("disk full")))
+        monkeypatch.setattr(
+            vector_store.VectorIndex, "save", Mock(side_effect=RuntimeError("disk full")),
+        )
     result = await ToolRetriever(store, ToolSearchConfig(), embedding).search(
         [record()], "task", "issue", ["issue"],
     )
@@ -100,12 +124,34 @@ async def test_filtered_catalog_and_query_context(tmp_path):
     })
     store.sync(hidden.server_id, [hidden])
     embedding = FakeEmbedder()
-    result = await ToolRetriever(store, ToolSearchConfig(), embedding).search(
+    retriever = ToolRetriever(store, ToolSearchConfig(), embedding)
+    assert (await retriever.search([hidden], "", "缺陷", [], mode="semantic")).ranking
+    result = await retriever.search(
         [allowed], "x" * 2000, "缺陷", ["unknown_keyword"],
     )
     assert result.ranking == []
-    assert len(embedding.queries[0][0]) == 1000
-    assert embedding.queries[0][1] == "缺陷"
+    assert len(embedding.queries[-1][0]) == 1000
+    assert embedding.queries[-1][1] == "缺陷"
+
+
+# 已缓存的高分隐藏工具不能挤掉允许项；边界并列按工具名稳定排序。
+async def test_native_top_k_filters_before_ranking_and_handles_ties(tmp_path):
+    store = CatalogStore(tmp_path / "tools.db")
+    embedder = FakeEmbedder()
+    allowed = [record(f"allowed_{i:02}") for i in reversed(range(12))]
+    hidden = [record(f"hidden_{i:02}") for i in range(15)]
+    with vector_store.open_vector_index(store.path, embedder.key, 3) as index:
+        index.save({
+            **{tool.search_text_hash: [1.0, 0.0, 0.0] for tool in hidden},
+            **{tool.search_text_hash: [0.6, 0.8, 0.0] for tool in allowed},
+        })
+    result = await ToolRetriever(store, ToolSearchConfig(), embedder).search(
+        allowed, "", "issue", [], mode="semantic",
+    )
+    assert result.method == "semantic", result.reason
+    assert [name for name, _ in result.ranking] == sorted(tool.public_name for tool in allowed)[:10]
+    assert [score for _, score in result.ranking] == pytest.approx([0.6] * 10)
+    assert embedder.encoded == 0
 
 
 # 任务背景、描述故意指向数据库；词面检索只能被明确传入的 issue 关键词影响。

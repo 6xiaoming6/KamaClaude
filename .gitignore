@@ -27,3 +27,4 @@ uv.lock
 !/docs/Docker-Run-Sandbox.md
 !/docs/MCP-Progressive-Loading.md
 !/docs/Parallel-Read-Tools.md
+!/docs/memory-examples/

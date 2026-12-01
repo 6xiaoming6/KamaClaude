@@ -5,6 +5,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from websockets.asyncio.server import ServerConnection
 
 from kama_claude.core.bus.events import RunStartedEvent, StepStartedEvent
 from kama_claude.core.transport.ipc_broadcaster import IpcEventBroadcaster
@@ -16,9 +17,10 @@ async def delivery():
     senders = []
 
     def make(broadcaster, error=None):
-        writer = MagicMock(spec=asyncio.StreamWriter)
-        writer.drain = AsyncMock(side_effect=error)
-        sender = ConnectionSender(writer, on_failure=lambda: broadcaster.unsubscribe(writer))
+        connection = MagicMock(spec=ServerConnection)
+        connection.transport = MagicMock()
+        connection.send = AsyncMock(side_effect=error)
+        sender = ConnectionSender(connection, on_failure=lambda: broadcaster.unsubscribe(sender))
         senders.append(sender)
         return sender
 
@@ -37,7 +39,7 @@ async def test_subscriber_receives_matching_event(delivery):
     broadcaster.subscribe(sender, ["run.*"])
     await broadcaster.handle(run_started())
     await sender._queue.join()
-    payload = json.loads(sender.writer.write.call_args[0][0])
+    payload = json.loads(sender.connection.send.call_args[0][0])
     assert payload["kind"] == "event" and payload["event"]["type"] == "run.started"
 
 
@@ -45,7 +47,7 @@ async def test_no_subscription_no_write(delivery):
     broadcaster = IpcEventBroadcaster()
     sender = delivery(broadcaster)
     await broadcaster.handle(run_started())
-    sender.writer.write.assert_not_called()
+    sender.connection.send.assert_not_called()
 
 
 async def test_topic_glob_matches_step_not_run(delivery):
@@ -55,8 +57,8 @@ async def test_topic_glob_matches_step_not_run(delivery):
     await broadcaster.handle(StepStartedEvent(run_id="r1", step=1, ts="t"))
     await broadcaster.handle(run_started())
     await sender._queue.join()
-    sender.writer.write.assert_called_once()
-    assert json.loads(sender.writer.write.call_args[0][0])["event"]["type"] == "step.started"
+    sender.connection.send.assert_awaited_once()
+    assert json.loads(sender.connection.send.call_args[0][0])["event"]["type"] == "step.started"
 
 
 @pytest.mark.parametrize("scope, expected", [("global", 2), ("run:r1", 1)])
@@ -67,18 +69,18 @@ async def test_scope_filters_run_ids(delivery, scope, expected):
     await broadcaster.handle(run_started())
     await broadcaster.handle(run_started("r2"))
     await sender._queue.join()
-    assert sender.writer.write.call_count == expected
+    assert sender.connection.send.await_count == expected
 
 
 async def test_unsubscribe_stops_delivery_without_closing_sender(delivery):
     broadcaster = IpcEventBroadcaster()
     sender = delivery(broadcaster)
     broadcaster.subscribe(sender, ["run.*"])
-    broadcaster.unsubscribe(sender.writer)
+    broadcaster.unsubscribe(sender)
     await broadcaster.handle(run_started())
     assert not sender.closed
-    await sender.send(b"rpc response\n")
-    sender.writer.write.assert_called_once_with(b"rpc response\n")
+    await sender.send(b"rpc response")
+    sender.connection.send.assert_awaited_once_with(b"rpc response", text=True)
 
 
 async def test_dead_connection_removed_after_failure(delivery):
@@ -88,6 +90,6 @@ async def test_dead_connection_removed_after_failure(delivery):
     await broadcaster.handle(run_started())
     await sender._queue.join()
     assert not broadcaster._subscriptions and sender.closed
-    sender.writer.write.reset_mock()
+    sender.connection.send.reset_mock()
     await broadcaster.handle(run_started())
-    sender.writer.write.assert_not_called()
+    sender.connection.send.assert_not_called()

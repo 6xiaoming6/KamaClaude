@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from kama_claude.core.bus.envelope import EventPushEnvelope
 from kama_claude.core.trace.record import TraceRecord
 from kama_claude.core.trace.writer import TraceWriter
-from kama_claude.core.transport.framing import encode_frame
+from kama_claude.core.transport.framing import encode_message
 from kama_claude.core.transport.sender import ConnectionSender
 
 logger = logging.getLogger(__name__)
@@ -58,9 +58,9 @@ class IpcEventBroadcaster:
         self._subscriptions.append(sub)
         return sub_id
 
-    # 移除指定 writer 的所有订阅
-    def unsubscribe(self, writer: asyncio.StreamWriter) -> None:
-        self._subscriptions = [s for s in self._subscriptions if s.sender.writer is not writer]
+    # 移除该连接的所有订阅，切换会话仍复用发送队列。
+    def unsubscribe(self, sender: ConnectionSender) -> None:
+        self._subscriptions = [s for s in self._subscriptions if s.sender is not sender]
 
     # 仅将匹配事件放进连接发送队列，网络等待由各连接独立承担。
     async def handle(self, event: BaseModel) -> None:
@@ -77,7 +77,7 @@ class IpcEventBroadcaster:
             event_dict["event_seq"] = self.sequence(sid)
 
 
-        dead: list[asyncio.StreamWriter] = []
+        dead: list[ConnectionSender] = []
 
         for sub in list(self._subscriptions):
             if not self._matches_topic(event_type, sub.topics):
@@ -86,9 +86,9 @@ class IpcEventBroadcaster:
                 continue
             try:
                 envelope = EventPushEnvelope(event=event_dict)
-                sub.sender.enqueue(encode_frame(envelope))
+                sub.sender.enqueue(encode_message(envelope))
                 if self._trace is not None:
-                    client_id = str(sub.sender.writer.get_extra_info("peername", "<unknown>"))
+                    client_id = str(sub.sender.connection.remote_address or "<unknown>")
                     self._trace.emit(
                         TraceRecord(
                             ts=_now(),
@@ -105,10 +105,10 @@ class IpcEventBroadcaster:
             except (ConnectionResetError, BrokenPipeError, OSError):
                 logger.debug("dead connection for sub %s, scheduling cleanup", sub.sub_id)
                 sub.sender.abort(ConnectionError("event delivery failed"))
-                dead.append(sub.sender.writer)
+                dead.append(sub.sender)
 
-        for writer in dead:
-            self.unsubscribe(writer)
+        for sender in dead:
+            self.unsubscribe(sender)
         # 只让出调度权，不等网络完成，避免突发事件饿死本来健康的发送任务。
         if self._subscriptions:
             await asyncio.sleep(0)

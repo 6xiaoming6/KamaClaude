@@ -9,6 +9,7 @@ from kama_claude.core.config import ExecutionConfig
 from kama_claude.core.tools.builtin.bash import BashTool
 from kama_claude.core.tools.builtin.list_dir import ListDirTool
 from kama_claude.core.tools.builtin.write_file import WriteFileTool
+from kama_claude.core.tools.errors import ToolError
 
 # ── bash ──────────────────────────────────────────────────────────────────────
 
@@ -72,6 +73,39 @@ async def test_write_file_creates_parent_dirs(tmp_path: Path) -> None:
     result = await WriteFileTool(tmp_path).invoke({"path": str(target), "content": "x"})
     assert not result.is_error
     assert target.exists()
+
+
+# 功能：默认覆盖、新建和追加各自使用准确的文件语义。
+# 设计：比较原始 UTF-8 字节，确保追加保留旧内容及调用方显式指定的换行。
+async def test_write_file_modes(tmp_path: Path) -> None:
+    writer = WriteFileTool(tmp_path)
+    target = tmp_path / "log.txt"
+    await writer.invoke({"path": target.name, "content": "before\r\n", "mode": "create"})
+    await writer.invoke({"path": target.name, "content": "中文\r\n", "mode": "append"})
+    assert target.read_bytes() == "before\r\n中文\r\n".encode()
+    with pytest.raises(ToolError, match="already exists") as exc:
+        await writer.invoke({"path": target.name, "content": "unwanted", "mode": "create"})
+    assert exc.value.error_type == "conflict"
+    assert target.read_bytes() == "before\r\n中文\r\n".encode()
+    await writer.invoke({"path": target.name, "content": "overwrite"})
+    assert target.read_bytes() == b"overwrite"
+
+
+# 功能：追加拒绝不存在的目标与超过整文件上限的结果。
+# 设计：检查文件是否实际被创建或改变，防止仅断言错误而遗漏副作用。
+async def test_write_file_append_requires_existing_and_bounded_file(tmp_path: Path) -> None:
+    writer = WriteFileTool(tmp_path)
+    target = tmp_path / "log.txt"
+    params = {"path": target.name, "content": "多", "mode": "append"}
+    with pytest.raises(ToolError, match="not found"):
+        await writer.invoke(params)
+    assert not target.exists()
+    original = b"x" * (1024 * 1024 - 2)
+    target.write_bytes(original)
+    with pytest.raises(ToolError, match="exceeds") as exc:
+        await writer.invoke(params)
+    assert exc.value.error_type == "resource_limit"
+    assert target.read_bytes() == original
 
 
 # 功能：验证 write_file 拒绝包含 .. 的路径并抛出 PermissionError

@@ -195,10 +195,10 @@ async def test_handler_error_releases_capacity():
 
 
 async def test_received_but_not_started_request_cannot_cross_shutdown_gate():
-    from tests.unit.test_connection_sender import Writer
+    from tests.unit.test_connection_sender import Connection
 
     server = SocketServer("127.0.0.1", 0)
-    writer = Writer(blocked=False)
+    writer = Connection(blocked=False)
     sender = ConnectionSender(writer)
     server._senders[writer] = sender
     server._requests[writer] = {}
@@ -219,10 +219,10 @@ async def test_received_but_not_started_request_cannot_cross_shutdown_gate():
 
 
 async def test_response_wait_remains_inside_request_quota():
-    from tests.unit.test_connection_sender import Writer
+    from tests.unit.test_connection_sender import Connection
 
     server = SocketServer("127.0.0.1", 0, max_requests=1)
-    writer = Writer()
+    writer = Connection()
     sender = ConnectionSender(writer)
     server._senders[writer] = sender
     server._requests[writer] = {}
@@ -243,10 +243,10 @@ async def test_response_wait_remains_inside_request_quota():
 
 
 async def test_closed_sender_cannot_launch_buffered_or_not_started_requests():
-    from tests.unit.test_connection_sender import Writer
+    from tests.unit.test_connection_sender import Connection
 
     server = SocketServer("127.0.0.1", 0)
-    writer = Writer(blocked=False)
+    writer = Connection(blocked=False)
     sender = ConnectionSender(writer)
     server._senders[writer] = sender
     server._requests[writer] = {}
@@ -260,9 +260,8 @@ async def test_closed_sender_cannot_launch_buffered_or_not_started_requests():
     server._admit(JsonRpcRequest(id="first", method="work"), writer)
     pending = list(server._requests[writer])
     sender.abort(ConnectionError("client closed"))
-    reader = asyncio.StreamReader()
-    reader.feed_data(JsonRpcRequest(id="buffered", method="work").model_dump_json().encode() + b"\n")
-    await server._read_loop(reader, writer)
+    writer.incoming = [JsonRpcRequest(id="buffered", method="work").model_dump_json()]
+    await server._read_loop(writer)
     await asyncio.gather(*pending)
     assert not executed and server._normal_active == 0
     await sender.close()

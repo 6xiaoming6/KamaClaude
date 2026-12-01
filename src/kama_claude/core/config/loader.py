@@ -39,8 +39,6 @@ def get_config() -> KamaConfig:
 
     apply_env(config)
     comp = config.compaction
-    if comp.tool_result_keep > comp.tool_result_limit:
-        raise SystemExit("Config error: tool_result_keep must not exceed tool_result_limit")
     try:
         comp.validate()
     except ValueError as exc:

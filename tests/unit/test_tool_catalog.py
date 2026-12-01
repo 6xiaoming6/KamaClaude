@@ -9,6 +9,7 @@ import pytest
 from kama_claude.core.config import McpServerConfig, ToolSearchConfig
 from kama_claude.core.discovery.model import CatalogTool, canonical, server_identity
 from kama_claude.core.discovery.store import CatalogError, CatalogStore
+from kama_claude.core.discovery.vector_store import open_vector_index
 from kama_claude.core.mcp.server import McpServerManager
 from tests.unit.discovery_support import mcp_client, record
 
@@ -39,11 +40,13 @@ def test_removal_and_server_isolation(tmp_path):
     other = CatalogTool.from_definition("other", "second", json.loads(first.definition_json))
     store.sync(first.server_id, [first])
     store.sync(other.server_id, [other])
-    store.save_vectors("model", {first.search_text_hash: [1.0, 0.0]})
+    with open_vector_index(store.path, "model", 2) as index:
+        index.save({first.search_text_hash: [1.0, 0.0]})
     assert store.sync(first.server_id, []) == 1
     assert store.current_hash(first.server_id, first.name) is None
     assert store.current_hash(other.server_id, other.name) == other.definition_hash
-    assert store.vector("model", first.search_text_hash) == [1.0, 0.0]
+    with open_vector_index(store.path, "model", 2) as index:
+        assert index.missing({first.search_text_hash}) == set()
     assert store.sync(first.server_id, []) == 0
 
 

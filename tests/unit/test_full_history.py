@@ -139,7 +139,7 @@ async def test_full_history_survives_preview_and_next_run(tmp_path: Path) -> Non
     full_result = first["messages"][2]["content"][0]["content"]
     assert full_result == "HEAD" + "中" * 40_000 + "TAIL"
     model_result = provider.calls[1]["messages"][2]["content"][0]["content"]
-    assert "chars omitted" in model_result and len(model_result) < len(full_result)
+    assert "bytes omitted" in model_result and len(model_result) < len(full_result)
     await mgr.send_message(session.id, "继续追问")
     reopened = await manager(SessionStore(tmp_path), provider, [tool]).open(session.id)
     assert reopened["messages"][:5] == first["messages"]

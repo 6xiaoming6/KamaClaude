@@ -219,10 +219,7 @@ def _apply_compaction(config: KamaConfig, value: Any) -> None:
     comp = value
     if not isinstance(comp, dict):
         raise SystemExit("Config error: [compaction] must be a table")
-    positive_keys = {
-        "tool_result_limit", "tool_result_keep", "context_window_tokens",
-        "keep_recent_turns",
-    }
+    positive_keys = {"context_window_tokens", "keep_recent_turns"}
     ratio_keys = {
         "output_reserve_ratio", "safety_margin_ratio", "recent_history_ratio",
         "summary_max_ratio", "summary_target_ratio",
@@ -238,7 +235,9 @@ def _apply_compaction(config: KamaConfig, value: Any) -> None:
             "Config migration: remove prune_target_ratio; replace keep_recent_groups with "
             "keep_recent_turns and recent_history_ratio"
         )
-    unknown_comp = set(comp) - {"auto_threshold", *positive_keys, *ratio_keys}
+    # 旧字符限制已由固定行数和字节限制替换，已有配置仍可启动。
+    obsolete_limits = {"tool_result_limit", "tool_result_keep"}
+    unknown_comp = set(comp) - {"auto_threshold", *positive_keys, *ratio_keys, *obsolete_limits}
     if unknown_comp:
         raise SystemExit(f"Unknown [compaction] keys: {', '.join(sorted(unknown_comp))}")
     if "auto_threshold" in comp:

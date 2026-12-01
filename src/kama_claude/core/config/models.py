@@ -101,8 +101,6 @@ class ExecutionConfig:
 @dataclass
 class CompactionConfig:
     auto_threshold: float = 0.8  # 请求前按有效窗口的 80% 触发，0 表示关闭自动摘要。
-    tool_result_limit: int = 32_000  # 固定字符数，避免普通代码片段过早裁剪。
-    tool_result_keep: int = 24_000  # 头尾保留的总字符数
     context_window_tokens: int = 1_048_576  # 默认使用 1M 有效窗口，不能超过模型实际能力。
     output_reserve_ratio: float = 0.03125  # 1M 窗口对应 32K 单次输出。
     safety_margin_ratio: float = 0.02

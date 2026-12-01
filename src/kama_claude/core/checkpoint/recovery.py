@@ -51,7 +51,22 @@ class SessionRecovery:
                 "closed" if cp.session["mode"] == "one_shot" else "waiting_for_input"
             )
             self._store.checkpoints.save(cp)
+        if run and run.status == "interrupted" and not running and self._queue_file_recovery(run):
+            self._store.checkpoints.save(cp)
         return cp
+
+    # 有持久意图的文件调用交由执行器核对；Bash 等工具仍保留未知状态。
+    def _queue_file_recovery(self, run: RunCheckpoint) -> bool:
+        changed = False
+        for tool in run.tools:
+            if (
+                tool.name in ("write_file", "edit_file") and tool.exposed
+                and tool.status in ("executing", "unknown") and tool.file_intent is not None
+            ):
+                tool.status = "pending"
+                tool.result = None
+                changed = True
+        return changed
 
     # 检查这次恢复是否合法，然后把检查点改成用户选择的状态
     def prepare_resume(
@@ -72,6 +87,7 @@ class SessionRecovery:
         if action == "abort":
             self._abort(cp, run)
         else:
+            self._queue_file_recovery(run)
             # 检查是否有结果未知的工具调用
             unknown = [t for t in run.tools if t.status in ("executing", "unknown")]
 
@@ -103,8 +119,6 @@ class SessionRecovery:
                 raise HandlerError(RECOVERY_REQUIRED, "run budget exhausted; abort this run")
             if Path(run.workspace).resolve() != Path.cwd().resolve():
                 raise HandlerError(RECOVERY_REQUIRED, f"start Core in workspace: {run.workspace}")
-
-
             if unknown and action != "retry_tool":
                 raise HandlerError(RECOVERY_REQUIRED, "tool outcome unknown; verify before retry")
             if action == "retry_tool" and not unknown:
@@ -137,7 +151,7 @@ class SessionRecovery:
                 "content": (
                     "Run aborted by user. Operation outcome is UNKNOWN; "
                     "do not assume failure or automatically repeat."
-                    if tool.status in ("unknown", "executing")
+                    if tool.status in ("unknown", "executing") or tool.file_intent is not None
                     else "Run aborted by user before this tool produced a result."
                 ),
             }

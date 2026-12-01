@@ -174,6 +174,7 @@ class SessionManager:
                     sid, goal, run_id, runner=runner,
                 ),
             )
+        
         if was_waiting:
             await self._bus.publish_safe(SessionResumedEvent(session_id=sid, ts=_now()))
         await self._bus.publish_safe(

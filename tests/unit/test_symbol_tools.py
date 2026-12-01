@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from kama_claude.core.bus.events import PermissionRequestedEvent
 from kama_claude.core.compact.output import ToolOutputPreparer
-from kama_claude.core.config import CompactionConfig, ExecutionConfig
+from kama_claude.core.config import ExecutionConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.permissions.policy import PermissionDecision, ToolPolicy
@@ -24,7 +24,7 @@ from kama_claude.core.tools.builtin import (
 )
 from kama_claude.core.tools.factory import builtin_tools
 from kama_claude.core.tools.files import ReadBudget
-from kama_claude.core.tools.output import MAX_RESULT_CHARS
+from kama_claude.core.tools.files import MAX_OUTPUT_BYTES
 from kama_claude.core.tools.symbols import parse_source
 from tests.unit.test_tool_contracts import execute
 from tests.unit.test_workspace import directory_link, unlink_directory
@@ -137,8 +137,11 @@ async def test_syntax_error_is_partial_and_unsupported_is_explicit(tmp_path: Pat
 
 
 async def test_bounded_json_survives_output_preparer(tmp_path: Path) -> None:
-    (tmp_path / "many.py").write_text("\n".join(f"def f_{i}(): pass" for i in range(200)), encoding="utf-8")
-    preparer = ToolOutputPreparer(CompactionConfig(tool_result_limit=100, tool_result_keep=50), None)
+    names = [f"f_{i}_{'x' * 160}" for i in range(200)]
+    (tmp_path / "many.py").write_text(
+        "\n".join(f"def {name}(): pass" for name in names), encoding="utf-8",
+    )
+    preparer = ToolOutputPreparer(None)
     tools_and_params = [
         (GetFileOutlineTool(tmp_path), {"path": "many.py", "limit": 200}),
         (SearchSymbolTool(tmp_path), {"name": "f_", "match": "partial", "limit": 200}),
@@ -147,15 +150,17 @@ async def test_bounded_json_survives_output_preparer(tmp_path: Path) -> None:
     ]
     for tool, params in tools_and_params:
         result = await tool.invoke(params)
-        assert len(result.content) <= MAX_RESULT_CHARS and result.preserve_in_context
+        assert len(result.content.encode("utf-8")) <= MAX_OUTPUT_BYTES and result.preserve_in_context
         projected = preparer.prepare("call", result)
         assert json.loads(projected) == json.loads(result.content)
     partial = json.loads((await GetFileOutlineTool(tmp_path).invoke({"path": "many.py", "limit": 200})).content)
     assert partial["reason"] == "output_limit" and 0 < len(partial["symbols"]) < 200
+    assert partial["omitted_records"] == 200 - len(partial["symbols"])
+    assert [symbol["name"] for symbol in partial["symbols"]] == names[:len(partial["symbols"])]
 
 
 async def test_large_symbol_output_pages_without_cutting_source(tmp_path: Path) -> None:
-    text = "def f():\n" + "".join(f"    x = '{i} 中文'\n" for i in range(600))
+    text = "def f():\n" + "".join(f"    x = '{i} {'中文' * 20}'\n" for i in range(600))
     (tmp_path / "big.py").write_bytes(text.encode("utf-8"))
     tool = ReadSymbolTool(tmp_path)
     pages: list[str] = []
@@ -178,8 +183,9 @@ async def test_unicode_separator_is_not_a_source_newline(tmp_path: Path) -> None
 
 
 async def test_long_line_is_explicit_error(tmp_path: Path) -> None:
-    (tmp_path / "one.py").write_text("def f(): return '" + "x" * 9000 + "'\n", encoding="utf-8")
-    result = await execute(ReadSymbolTool(tmp_path), {"path": "one.py", "name": "f"})
+    text = "def f():\n    return '" + "x" * MAX_OUTPUT_BYTES + "'\n"
+    (tmp_path / "one.py").write_text(text, encoding="utf-8")
+    result = await execute(ReadSymbolTool(tmp_path), {"path": "one.py", "name": "f", "start_line": 2})
     assert result.error_type == "resource_limit" and "read_file" in result.content
 
 

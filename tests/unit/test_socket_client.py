@@ -5,30 +5,27 @@ import json
 from typing import Any
 
 import pytest
+from websockets.asyncio.server import Server, ServerConnection, serve
 
 from kama_claude.core.transport.socket_client import IpcError, SocketClient
 
 
 async def _start_mock_server(
     handler: Any,
-) -> tuple[asyncio.Server, int]:
-    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+) -> tuple[Server, int]:
+    server = await serve(handler, "127.0.0.1", 0)
     port: int = server.sockets[0].getsockname()[1]
     return server, port
 
 
 # 功能：验证 send_command 向 mock server 发送 JSON-RPC 请求并正确解析响应 result
-# 设计：用 asyncio.start_server + port 0 启动内存中的 mock server，避免依赖真实 daemon；
+# 设计：用 WebSocket 测试服务器验证请求和响应，避免依赖真实 daemon；
 #       loop_task 并发运行 run_event_loop，使 send_command 的 future 能被 _dispatch 解析
 async def test_send_command_returns_result() -> None:
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        line = await reader.readline()
-        req = json.loads(line)
+    async def handle(connection: ServerConnection) -> None:
+        req = json.loads(await connection.recv())
         resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"pong": True}}
-        writer.write(json.dumps(resp).encode() + b"\n")
-        await writer.drain()
-        writer.close()
-        await writer.wait_closed()
+        await connection.send(json.dumps(resp))
 
     server, port = await _start_mock_server(handle)
     async with server:
@@ -49,18 +46,14 @@ async def test_send_command_returns_result() -> None:
 # 功能：验证 server 返回 JSON-RPC error 时 send_command 抛出 IpcError 并携带正确错误码
 # 设计：mock server 返回 error 对象（code=-32601），断言异常类型和 code 属性，确认客户端的错误路径处理
 async def test_send_command_raises_ipc_error() -> None:
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        line = await reader.readline()
-        req = json.loads(line)
+    async def handle(connection: ServerConnection) -> None:
+        req = json.loads(await connection.recv())
         resp = {
             "jsonrpc": "2.0",
             "id": req["id"],
             "error": {"code": -32601, "message": "Method not found"},
         }
-        writer.write(json.dumps(resp).encode() + b"\n")
-        await writer.drain()
-        writer.close()
-        await writer.wait_closed()
+        await connection.send(json.dumps(resp))
 
     server, port = await _start_mock_server(handle)
     async with server:
@@ -86,16 +79,12 @@ async def test_event_push_routed_to_handler() -> None:
     received_events: list[dict[str, Any]] = []
     push_done = asyncio.Event()
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        line = await reader.readline()
-        req = json.loads(line)
+    async def handle(connection: ServerConnection) -> None:
+        req = json.loads(await connection.recv())
         resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"subscription_id": "sub-1"}}
-        writer.write(json.dumps(resp).encode() + b"\n")
+        await connection.send(json.dumps(resp))
         push = {"kind": "event", "event": {"type": "run.started", "run_id": "r1"}}
-        writer.write(json.dumps(push).encode() + b"\n")
-        await writer.drain()
-        writer.close()
-        await writer.wait_closed()
+        await connection.send(json.dumps(push))
 
     server, port = await _start_mock_server(handle)
     async with server:
@@ -123,12 +112,11 @@ async def test_event_push_routed_to_handler() -> None:
 
 
 # 功能：验证 server 关闭连接后 run_event_loop 正常退出（不挂起）
-# 设计：mock server 立即关闭写流，client readline 收到空字节后退出循环；
+# 设计：mock server 立即发送正常关闭帧，client 退出接收循环；
 #       用 asyncio.wait_for 设置超时，防止 loop 意外挂起导致测试卡死
 async def test_run_event_loop_exits_on_server_close() -> None:
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        writer.close()
-        await writer.wait_closed()
+    async def handle(connection: ServerConnection) -> None:
+        await connection.close()
 
     server, port = await _start_mock_server(handle)
     async with server:

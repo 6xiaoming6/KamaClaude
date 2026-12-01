@@ -85,6 +85,7 @@ def _runner(
 ) -> AgentRunner:
     config = KamaConfig()
     config.agent.max_steps = max_steps
+    config.execution.backend = "host"  # 审批流程用例使用本机子进程，Docker 有独立测试。
     return AgentRunner(
         config,
         bus=bus,

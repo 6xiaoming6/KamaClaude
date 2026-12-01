@@ -132,10 +132,8 @@ async def test_external_image_still_needs_backend_path_approval(tmp_path):
 async def test_output_preparation_and_ui_do_not_crop_or_display_base64(tmp_path):
     result = await ReadFileTool(tmp_path).invoke({"path": picture(tmp_path).name})
     frozen = deepcopy(result.images)
-    result.content += " detailed metadata" * 100
-    prepared = ToolOutputPreparer(
-        CompactionConfig(tool_result_limit=100, tool_result_keep=40), tmp_path,
-    ).prepare("image", result)
+    result.content += " detailed metadata" * 3_000
+    prepared = ToolOutputPreparer(tmp_path).prepare("image", result)
     assert prepared[-1] == frozen[0] and result.images == frozen
     assert "truncated" in prepared[0]["text"]
     assert "base64" not in ConversationView._tool_result_text(prepared)

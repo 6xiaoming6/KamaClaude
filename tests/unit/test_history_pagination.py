@@ -68,8 +68,8 @@ async def test_page_boundaries_and_single_large_record(tmp_path, monkeypatch):
 
 async def test_full_history_larger_than_frame_can_be_read_over_real_tcp(tmp_path, monkeypatch):
     store, manager, sid = await history(tmp_path, monkeypatch)
-    monkeypatch.setattr(socket_client, "_MAX_LINE_BYTES", 2048)
-    monkeypatch.setattr(socket_server, "_MAX_LINE_BYTES", 2048)
+    monkeypatch.setattr(socket_client, "_MAX_MESSAGE_BYTES", 2048)
+    monkeypatch.setattr(socket_server, "_MAX_MESSAGE_BYTES", 2048)
     assert (store.session_dir(sid) / "thread.jsonl").stat().st_size > 2048
     app = CoreApp()
     app._sessions, app._broadcaster = manager, IpcEventBroadcaster()

@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import json
-import math
 import sqlite3
 from contextlib import closing
 from dataclasses import astuple
 from pathlib import Path
-from typing import Any
 
 from kama_claude.core.discovery.model import CatalogTool
 
@@ -32,10 +29,6 @@ class CatalogStore:
                 definition_hash TEXT NOT NULL, search_text TEXT NOT NULL,
                 search_text_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (server_id, name)
-            );
-            CREATE TABLE IF NOT EXISTS vectors (
-                model_key TEXT NOT NULL, text_hash TEXT NOT NULL, values_json TEXT NOT NULL,
-                PRIMARY KEY (model_key, text_hash)
             );
         """)
         return db
@@ -88,36 +81,3 @@ class CatalogStore:
                 return str(row[0]) if row else None
         except (OSError, sqlite3.Error) as exc:
             raise CatalogError(f"cannot read tool catalog: {exc}") from exc
-
-    # 损坏向量视为缓存未命中，随后覆盖重建，不让 NaN 进入相似度计算。
-    def vector(self, model_key: str, text_hash: str) -> list[float] | None:
-        try:
-            with closing(self._connect()) as db:
-                row = db.execute(
-                    "SELECT values_json FROM vectors WHERE model_key=? AND text_hash=?",
-                    (model_key, text_hash),
-                ).fetchone()
-            if row is None:
-                return None
-            value: Any = json.loads(row[0])
-            if not isinstance(value, list) or not value or any(
-                type(x) not in (int, float) or not math.isfinite(x) for x in value
-            ):
-                return None
-            norm = math.hypot(*value)
-            return [float(x) / norm for x in value] if norm > 0 and math.isfinite(norm) else None
-        except (ValueError, TypeError):
-            return None
-        except (OSError, sqlite3.Error) as exc:
-            raise CatalogError(f"cannot read embedding cache: {exc}") from exc
-
-    # 向量只保存 JSON 数值，模型切换不会覆盖其他模型的缓存。
-    def save_vectors(self, model_key: str, vectors: dict[str, list[float]]) -> None:
-        try:
-            with closing(self._connect()) as db, db:
-                db.executemany("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?)", [
-                    (model_key, key, json.dumps(value, allow_nan=False))
-                    for key, value in vectors.items()
-                ])
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            raise CatalogError(f"cannot save embedding cache: {exc}") from exc

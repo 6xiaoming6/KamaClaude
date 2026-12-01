@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import logging
 import os
 import tempfile
@@ -60,14 +61,22 @@ class DockerCommandExecutor:
         self.name = f"kamaclaude-{self.attempt}"
         self._container = False
         self._ready = False
+        self._network_enabled = False
         self._closed = False
         self._cleanup_done = False
         self._cleanup_ok = True
         self._mask: tempfile.TemporaryDirectory[str] | None = None
         self._lock = asyncio.Lock()
 
-    # 审批和 executing 已提交后才会进入此处，不提前创建容器或运行用户命令。
-    async def execute(self, command: str, timeout: float) -> CommandResult:
+    # 当前容器联网状态；新执行器始终断网，不复用旧 Run 或父任务的授权。
+    @property
+    def network_enabled(self) -> bool:
+        return self._network_enabled and not self._closed
+
+    # 审批和 executing 已提交后才会进入此处，联网批准只能由内部执行入口传入。
+    async def execute(
+        self, command: str, timeout: float, *, network_approved: bool = False,
+    ) -> CommandResult:
         async with self._lock:
             if self._closed:
                 return CommandResult("", None, "Run sandbox is closed; start a new Run",
@@ -77,6 +86,9 @@ class DockerCommandExecutor:
                 if not self._ready:
                     async with asyncio.timeout(30):
                         await self._prepare()
+                if network_approved and not self._network_enabled:
+                    async with asyncio.timeout(15):
+                        await self._enable_network()
                 env_args = [item for key, value in container_env(self.config).items()
                             for item in ("--env", f"{key}={value}")]
                 submitted = True
@@ -122,7 +134,7 @@ class DockerCommandExecutor:
         docker = self.config.docker
         args = [
             "create", "--name", self.name, "--pull", "never", "--init",
-            "--network", "bridge", "--read-only", "--cap-drop", "ALL",
+            "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--user", f"{uid}:{gid}",
             "--cpus", str(docker.cpus), "--memory", f"{docker.memory_mb}m",
             "--memory-swap", f"{docker.memory_mb}m", "--pids-limit", str(docker.pids_limit),
@@ -154,6 +166,22 @@ class DockerCommandExecutor:
         await self.cli.checked("start", self.name)
         self._ready = True
         log.info("sandbox started run_id=%s container=%s image=%s", self.run_id, self.name, image)
+
+    # 保留容器内文件和依赖，先退出 none 网络再连接 bridge；失败关闭容器，不运行命令。
+    async def _enable_network(self) -> None:
+        await self.cli.checked("network", "disconnect", "none", self.name, timeout=5)
+        await self.cli.checked("network", "connect", "bridge", self.name, timeout=5)
+        raw = await self.cli.checked(
+            "inspect", "--format", "{{json .NetworkSettings.Networks}}", self.name, timeout=5,
+        )
+        try:
+            networks = json.loads(raw)
+        except ValueError as exc:
+            raise RuntimeError("Invalid sandbox network inspection") from exc
+        if not isinstance(networks, dict) or set(networks) != {"bridge"}:
+            raise RuntimeError("Could not verify approved sandbox network")
+        self._network_enabled = True
+        log.info("sandbox network enabled run_id=%s container=%s", self.run_id, self.name)
 
     # 外部取消不能跳过容器清理，但清理自身有独立的五秒期限。
     async def _protected_close(self) -> bool:

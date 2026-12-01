@@ -10,8 +10,6 @@ keep_recent_turns = 3
 recent_history_ratio = 0.25        # 近期原文最多 64K
 summary_max_ratio = 0.0625         # 摘要输出上限 16K
 summary_target_ratio = 0.03125     # 摘要软目标最多 8K
-tool_result_limit = 32000          # 固定字符数，不随窗口变化
-tool_result_keep = 24000
 
 [memory]
 global_auto_ratio = 0.002

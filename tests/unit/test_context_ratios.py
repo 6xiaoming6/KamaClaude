@@ -5,14 +5,12 @@ import math
 import pytest
 
 from kama_claude.core.compact.compactor import Compactor
-from kama_claude.core.compact.output import ToolOutputPreparer
 from kama_claude.core.config import CompactionConfig, KamaConfig, MemoryConfig
 from kama_claude.core.config.environment import apply_env
 from kama_claude.core.config.toml import apply_toml
 from kama_claude.core.memory.model import MemoryError
 from kama_claude.core.memory.store import MemoryStore
 from kama_claude.core.runner import AgentRunner
-from kama_claude.core.tools.base import ToolResult
 from tests.unit.test_compactor import history, provider
 
 
@@ -123,17 +121,6 @@ def test_mcp_budget_is_derived_when_new_run_is_frozen():
     second = runner._new_run_state("goal", "second", ["finish"])
     assert first.max_loaded_schema_tokens == 655
     assert second.max_loaded_schema_tokens == 10485
-
-
-def test_tool_output_preview_stays_fixed_when_window_changes(tmp_path):
-    config = CompactionConfig(context_window_tokens=65_536)
-    preparer = ToolOutputPreparer(config, tmp_path)
-    result = ToolResult("HEAD" + "x" * 40000 + "TAIL")
-    before = preparer.prepare("tool", result)
-    config.context_window_tokens = 1_048_576
-    after = preparer.prepare("tool", result)
-    assert before == after and "HEAD" in after and "TAIL" in after
-    assert config.tool_result_limit == 32000 and config.tool_result_keep == 24000
 
 
 async def test_actual_fixed_prefix_cannot_be_hidden_by_history_ratios():

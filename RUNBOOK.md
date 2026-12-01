@@ -55,8 +55,8 @@ cp .env.example .env
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `KAMA_CONFIG` | `~/.kama/config.toml` | 覆盖配置文件路径 |
-| `KAMA_HOST` | `127.0.0.1` | TCP 监听地址 |
-| `KAMA_PORT` | `7437` | TCP 监听端口 |
+| `KAMA_HOST` | `127.0.0.1` | WebSocket 监听与连接地址 |
+| `KAMA_PORT` | `7437` | WebSocket 监听与连接端口 |
 | `KAMA_LOG_LEVEL` | `INFO` | 日志级别（DEBUG / INFO / WARNING / ERROR） |
 | `KAMA_LOG_FILE` | `~/.kama/logs/core.log` | 日志文件路径（留空则仅输出 stderr） |
 | `KAMA_LOG_FORMAT` | `text` | 日志格式（`text` 或 `json`） |

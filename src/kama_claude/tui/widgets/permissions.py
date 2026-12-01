@@ -62,6 +62,7 @@ class PermissionSelect(Vertical):
         session_id: str = "",
         run_id: str = "",
         tool_name: str = "",
+        permission_kind: str = "tool",
     ) -> None:
         super().__init__()
         self._request_id = request_id
@@ -77,6 +78,11 @@ class PermissionSelect(Vertical):
             raise ValueError("permission request has no valid choices")
         allowed = {choice[0] for choice in self._choices}
         self._key_map = {key: value for key, value in self._KEY_MAP.items() if value in allowed}
+        if permission_kind == "network":
+            self._choices = tuple(
+                (value, "允许当前 Run 联网" if value == "allow_once" else "拒绝联网", hint)
+                for value, _, hint in self._choices
+            )
         if tool_name in {"write_file", "edit_file"}:
             operation = "编辑" if tool_name == "edit_file" else "写入"
             self._choices = tuple(

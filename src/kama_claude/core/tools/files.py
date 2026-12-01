@@ -7,6 +7,7 @@ import time
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
+from hashlib import file_digest
 from pathlib import Path
 
 from kama_claude.core.tools.errors import ToolError
@@ -14,6 +15,7 @@ from kama_claude.core.workspace import WorkspacePathError
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_OUTPUT_BYTES = 50 * 1024
+MAX_OUTPUT_LINES = 2_000
 
 
 @dataclass
@@ -118,10 +120,26 @@ def encode_text(content: str) -> bytes:
     return encoded
 
 
-# 同目录临时文件完整落盘后替换；编辑额外核对原始内容，保留现有文件权限
-def atomic_write(path: Path, content: bytes, *, expected: bytes | None = None) -> None:
+# 流式计算目标字节哈希；缺失和空文件分别返回 None 与空字节哈希。
+def file_hash(path: Path) -> str | None:
     check_target(path)
-    if path.exists() and not path.is_file():
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ToolError(f"target is not a regular file: {path}")
+        with path.open("rb") as stream:
+            return file_digest(stream, "sha256").hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+# 同目录写入并刷盘；替换前比对原内容，新建用系统的排他创建行为。
+def atomic_write(
+    path: Path, content: bytes, *, expected_hash: str | None = None, create_only: bool = False,
+) -> None:
+    check_target(path)
+    if create_only and path.exists():
+        raise ToolError("file already exists", "conflict")
+    if not create_only and path.exists() and not path.is_file():
         raise ToolError(f"target is not a regular text file: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
@@ -131,18 +149,21 @@ def atomic_write(path: Path, content: bytes, *, expected: bytes | None = None) -
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        if path.exists():
+        if not create_only and path.exists():
             os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
         check_target(path)
-        if expected is not None:
+        if expected_hash is not None and file_hash(path) != expected_hash:
+            raise ToolError("file changed before commit; read it again", "conflict")
+        if create_only:
             try:
-                with path.open("rb") as original:
-                    current = original.read(MAX_FILE_BYTES + 1)
-            except FileNotFoundError as exc:
-                raise ToolError("file changed before commit; read it again", "conflict") from exc
-            if current != expected:
-                raise ToolError("file changed before commit; read it again", "conflict")
-        os.replace(temporary, path)
+                if os.name == "nt":
+                    os.rename(temporary, path)  # Windows 的 rename 在目标存在时失败。
+                else:
+                    os.link(temporary, path)
+            except FileExistsError as exc:
+                raise ToolError("file already exists", "conflict") from exc
+        else:
+            os.replace(temporary, path)
     finally:
         if temporary is not None:
             with suppress(OSError):

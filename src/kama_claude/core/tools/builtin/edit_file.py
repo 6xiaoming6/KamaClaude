@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import difflib
 import json
+from hashlib import sha256
 from pathlib import Path
 from typing import Self
 
 from pydantic import Field, model_validator
 
-from kama_claude.core.tools.base import FileTool, ToolParams, ToolResult
+from kama_claude.core.tools.base import ToolParams, ToolResult
 from kama_claude.core.tools.errors import ToolError
-from kama_claude.core.tools.files import MAX_FILE_BYTES, atomic_write, encode_text, read_editable
+from kama_claude.core.tools.file_mutation import FileMutationTool, PreparedFileMutation
+from kama_claude.core.tools.files import MAX_FILE_BYTES, encode_text, read_editable
 
 
 class EditFileParams(ToolParams):
@@ -25,7 +27,7 @@ class EditFileParams(ToolParams):
         return self
 
 
-class EditFileTool(FileTool):
+class EditFileTool(FileMutationTool):
     name = "edit_file"
     description = (
         "Replace exactly one occurrence of old_text in an existing UTF-8 text file, then return "
@@ -37,8 +39,8 @@ class EditFileTool(FileTool):
     params_model = EditFileParams
     input_schema = EditFileParams.model_json_schema()
 
-    # 精确匹配后才生成新内容，提交前核对原文，失败不覆盖文件
-    async def _invoke_path(self, params: dict[str, object], path: Path) -> ToolResult:
+    # 精确匹配后生成预期内容与差异，同时保留原文哈希供检查点核对。
+    def prepare_mutation(self, params: dict[str, object], path: Path) -> PreparedFileMutation:
         parsed = EditFileParams.model_validate(params)
         raw = read_editable(path)
         before = raw.decode("utf-8-sig")
@@ -68,7 +70,7 @@ class EditFileTool(FileTool):
         preview = "\n".join(difference[:200])
         truncated = len(difference) > 200 or len(preview) > 12_000
         preview = preview[:12_000]
-        atomic_write(path, encoded, expected=raw)
-        return ToolResult(content=json.dumps({
+        result = ToolResult(content=json.dumps({
             "path": str(path), "replacements": 1, "diff": preview, "diff_truncated": truncated,
         }, ensure_ascii=False))
+        return PreparedFileMutation(path, sha256(raw).hexdigest(), encoded, result)

@@ -8,13 +8,14 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from kama_claude.core.context import RunStopRequested
 from kama_claude.core.permissions.mode import PermissionMode
 from kama_claude.core.permissions.policy import (
     DEFAULT_POLICIES,
+    PermissionAssessment,
     PermissionDecision,
     ToolPolicy,
     assess,
@@ -99,6 +100,7 @@ class PermissionManager:
         path_access: PathAccess | None = None, *, run_id: str = "",
         workspace: Path | None = None,
         command_platform: str | None = None, execution_context: str = "",
+        permission_kind: Literal["tool", "network"] = "tool",
     ) -> tuple[bool, str]:
         params = deepcopy(params)
         assessment = assess(
@@ -111,10 +113,23 @@ class PermissionManager:
             or self._is_persistently_denied(tool_name, params)
         ):
             return False, "auto_deny"
+        if permission_kind == "network":
+            # 联网是独立权限，full、工具授权和会话缓存都不能自动批准。
+            if tool_name != "bash" or not params.get("require_network"):
+                raise ValueError("network approval requires an explicit bash network request")
+            assessment = PermissionAssessment(
+                PermissionDecision.ASK,
+                "申请当前 Run 容器联网：" + str(params.get("network_reason", "")),
+                reusable=False,
+            )
         root = path_access.workspace if path_access is not None else (workspace or Path.cwd())
         file_key = None
         scope = None
-        description = "仅本次操作"
+        description = (
+            "仅当前 Run 的整个 Docker 容器（含已有后台进程）；后续命令保持联网；"
+            "新 Run、子 Run 和恢复执行需重新申请"
+            if permission_kind == "network" else "仅本次操作"
+        )
         decisions: tuple[str, ...] = _ONCE_DECISIONS
         if (
             tool_name in {"write_file", "edit_file"} and path_access is not None
@@ -146,6 +161,8 @@ class PermissionManager:
             "tool_use_id": tool_use_id, "tool_name": tool_name,
             "params": params, "param_preview": param_preview(tool_name, params),
             "workspace": str(root.resolve()),
+            "permission_kind": permission_kind,
+            "execution_context": execution_context,
             "reason": assessment.reason + (f"；{execution_context}" if execution_context else ""),
             "approval_scope": description,
             "allowed_decisions": list(decisions),

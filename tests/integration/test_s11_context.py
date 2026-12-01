@@ -26,7 +26,7 @@ async def test_completed_output_preparation_recovers_after_core_restart(
         assert before.run.phase == "tools" and before.run.tool_index == 1
         assert before.run.tools[0].status == "completed"
         assert not before.run.tools[0].output_prepared
-        assert before.run.tools[0].result["content"] == "HEAD" + "x" * 10_000 + "TAIL"
+        assert before.run.tools[0].result["content"] == "HEAD\n" + "x\n" * 2_100 + "TAIL"
         assert (tmp_path / "effects.txt").read_text(encoding="utf-8").splitlines() == ["a"]
         daemon.kill()
         await close(client, receiver)
@@ -44,12 +44,12 @@ async def test_completed_output_preparation_recovers_after_core_restart(
         work_result = next(block for message in working if isinstance(message["content"], list)
                            for block in message["content"] if block.get("type") == "tool_result"
                            and block.get("tool_use_id") == "tool-a")
-        assert "chars omitted" in work_result["content"]
+        assert "bytes omitted" in work_result["content"]
         history = store.read_history(sid)
         full_result = next(block for message in history if isinstance(message["content"], list)
                            for block in message["content"] if block.get("type") == "tool_result"
                            and block.get("tool_use_id") == "tool-a")
-        assert full_result["content"] == "HEAD" + "x" * 10_000 + "TAIL"
+        assert full_result["content"] == "HEAD\n" + "x\n" * 2_100 + "TAIL"
         archive = next(store.runs_dir(sid).glob("*/outputs/*.txt"))
         assert archive.read_text(encoding="utf-8") == full_result["content"]
         assert final["messages"] == store.read_history(sid, include_metadata=True)

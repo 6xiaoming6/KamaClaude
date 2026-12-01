@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import AliasChoices, BaseModel, Field, ValidationError, model_validator
 
 from kama_claude.core.execution.model import ExecutionSnapshot
 from kama_claude.core.memory.model import MemorySnapshot
@@ -26,15 +26,23 @@ class UsageAnchor(BaseModel):
     message_count: int = Field(ge=0, strict=True)
     prefix_hash: str
 
-# 某一个工具的检查点
-# 记录工具状态：等待执行、等待审批、执行中、结果未知、已完成
-# 恢复时根据状态判断是否需要重新执行
+# 绑定已批准的文件路径与前后内容；空的前置哈希代表文件尚未创建。
+class FileMutationIntent(BaseModel):
+    path: str
+    before_hash: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+    after_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+# 保存单个工具的执行状态与结果，恢复时据此决定是否执行。
 class ToolCheckpoint(BaseModel):
     id: str
     name: str
     input: dict[str, Any]
     status: Literal["pending", "awaiting_approval", "executing", "unknown", "completed"] = "pending"
     result: dict[str, Any] | None = None
+    file_intent: FileMutationIntent | None = Field(
+        default=None, validation_alias=AliasChoices("file_intent", "append_intent"),
+    )
     attempts: int = 0
     output_prepared: bool = True  # 旧快照已在历史中；新调用显式设为 False。
     exposed: bool = True  # 回复产生时是否展示过此工具，防止同批先搜索再越过加载步骤。
@@ -95,6 +103,7 @@ class RunCheckpoint(BaseModel):
     no_progress_limit: int = 0  # 旧 Run 缺省关闭，新 Run 按本轮配置冻结。
     progress: ProgressState = Field(default_factory=ProgressState)
     step: int = 0
+    overflow_recovery_step: int | None = Field(default=None, ge=0)  # 同一步最多应急压缩一次。
     status: Literal["running", "interrupted", "success", "failed"] = "running"
     phase: Literal["ready", "llm", "tools", "finished"] = "ready"
     tools: list[ToolCheckpoint] = Field(default_factory=list)

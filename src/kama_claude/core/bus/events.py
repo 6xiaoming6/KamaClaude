@@ -237,6 +237,8 @@ class PermissionRequestedEvent(BaseModel):
     params: dict[str, Any]
     param_preview: str
     reason: str = ""  # 为什么要求审批
+    permission_kind: Literal["tool", "network"] = "tool"  # 联网独立审批，不受 full 放行
+    execution_context: str = ""  # 后端绑定的执行环境，不能由模型指定
     approval_scope: str = "仅本次操作"  # 文件会话授权只针对当前工具与后端实际路径
     workspace: str | None = None  # 文件工具绑定的根目录
     resolved_path: str | None = None  # 实际访问目标，包含链接解析结果

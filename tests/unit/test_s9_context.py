@@ -30,7 +30,6 @@ def make_loop(
         context_window_tokens=8_192, output_reserve_ratio=(512) / (8_192),
         recent_history_ratio=0.2,  # 小窗口用例固定保留额度，避免日常默认值改变故障注入位置。
         summary_max_ratio=(256) / (8_192), summary_target_ratio=(256) / (2 * (8_192)), auto_threshold=0.1,
-        tool_result_limit=8_000, tool_result_keep=4_000,  # 小窗口故障测试显式使用小预览。
     )
     context = ExecutionContext(
         run=RunCheckpoint(
@@ -162,7 +161,7 @@ class LargeTool(BaseTool):
     # 返回超过裁剪阈值的确定结果
     async def invoke(self, params: dict[str, object]) -> ToolResult:
         self.calls += 1
-        return ToolResult("HEAD" + "x" * 40_000 + "TAIL")
+        return ToolResult("HEAD\n" + "x\n" * 2_100 + "TAIL")
 
 
 # 功能：验证工具已完成后归档失败，继续运行只整理输出而不重新执行工具
@@ -195,7 +194,7 @@ async def test_archive_failure_preserves_completed_tool(
     archived = list((tmp_path / "outputs").glob("*.txt"))
     assert len(archived) == 1 and archived[0].read_text(encoding="utf-8").endswith("TAIL")
     sent = model.chat.call_args.kwargs["messages"][2]["content"][0]["content"]
-    assert sent.startswith("HEAD") and sent.endswith("TAIL") and "chars omitted" in sent
+    assert sent.startswith("HEAD\n") and "TAIL" not in sent and "bytes omitted" in sent
 
 
 # 功能：验证本批多个新工具结果先归档再参与预算，触发不依赖旧 API 占比
@@ -221,7 +220,7 @@ async def test_new_multi_tool_results_are_archived_before_budget(tmp_path: Path)
     retained = next(m["content"] for m in sent if isinstance(m["content"], list) and m["role"] == "user")
     assert [block["tool_use_id"] for block in retained] == ["a", "b"]
     assert retained[1]["is_error"] is True
-    assert all("chars omitted" in block["content"] for block in retained)
+    assert all("bytes omitted" in block["content"] for block in retained)
 
 
 # 功能：验证手动和自动压缩使用相同候选规则，且通知发生在真实检查点提交之后

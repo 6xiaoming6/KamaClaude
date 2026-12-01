@@ -21,7 +21,7 @@ from kama_claude.core.transport.sender import ConnectionSender
 from kama_claude.core.transport.socket_client import SocketClient
 from kama_claude.core.transport.socket_server import SocketServer
 from tests.unit.test_checkpoint_recovery import Provider
-from tests.unit.test_connection_sender import Writer
+from tests.unit.test_connection_sender import Connection
 
 
 # 普通 RPC 等待 Run 占满额度时，停止控制仍可用；工具完成后两个 RPC 都正常返回。
@@ -71,7 +71,7 @@ async def test_graceful_interrupt_works_while_send_request_occupies_slot(tmp_pat
         await server.stop()
 
 
-# 真实 Core 协调层、TCP、检查点和 Loop；只有模型回复由事件控制。
+# 真实 Core 协调层、WebSocket、检查点和 Loop；只有模型回复由事件控制。
 async def test_rpc_disconnect_reclaims_request_but_core_run_continues(tmp_path: Path):
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -131,16 +131,16 @@ async def test_rpc_disconnect_reclaims_request_but_core_run_continues(tmp_path: 
         await server.stop()
 
 
-# 一帧额度也能完成大量回放，证明回放按写出节奏推进而不是瞬间填满队列。
+# 仅容纳一条消息的队列也能回放大量事件，证明回放按发送节奏推进。
 async def test_replay_paces_output_and_precedes_rpc_response(tmp_path, monkeypatch):
     path = tmp_path / "events.jsonl"
     events = [{"type": "run.started", "run_id": "r", "goal": str(index)} for index in range(300)]
     path.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
     monkeypatch.setattr(core_app, "events_file", lambda _: path)
-    writer = Writer(blocked=False)
-    sender = ConnectionSender(writer, max_frames=1)
+    writer = Connection(blocked=False)
+    sender = ConnectionSender(writer, max_messages=1)
     count = await CoreApp()._replay_events("r", sender, ["run.*"])
-    await sender.send(b'{"jsonrpc":"2.0","id":"subscribe","result":{}}\n')
+    await sender.send(b'{"jsonrpc":"2.0","id":"subscribe","result":{}}')
     await sender.close()
     payloads = [json.loads(frame) for frame in writer.output]
     assert count == 300 and [frame["event"] for frame in payloads[:-1]] == events

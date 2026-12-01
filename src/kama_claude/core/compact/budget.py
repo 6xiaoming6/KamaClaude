@@ -9,8 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-TOOL_RESULT_LIMIT = 8_000
-TOOL_RESULT_KEEP = 4_000
+from kama_claude.core.tools.files import MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES
+
 _OUTPUT_MARKER = "[kama: tool output truncated; full output: "
 ARCHIVED_RESULT_MARKER = "[kama: archived tool result] "
 
@@ -104,11 +104,43 @@ def read_archived_output(text: str, tool_id: str) -> tuple[str, Path] | None:
     return None
 
 
-# 保留工具输出的头尾；提供输出目录时先归档全文，不改原消息和工具执行状态
+# 先归档，再为末尾提示预留一行和字节空间；裁剪后的正文始终是原文前缀。
+def preview_tool_output(
+    text: str, tool_id: str, outputs_dir: Path | None, *, from_history: bool = False,
+) -> str:
+    raw = text.encode("utf-8")
+    total_lines = text.count("\n") + int(bool(text) and not text.endswith("\n"))
+    if len(raw) <= MAX_OUTPUT_BYTES and total_lines <= MAX_OUTPUT_LINES:
+        return text
+    if from_history and read_archived_output(text, tool_id) is not None:
+        return text
+    if outputs_dir is not None:
+        location = str(archive_tool_output(tool_id, text, outputs_dir))
+    elif from_history:
+        location = "original session history"
+    else:
+        raise OSError("tool output archive directory unavailable")
+
+    marker = f"{_OUTPUT_MARKER}{location}; "
+    # 用全文的计数预留空间，实际省略数量写在最后。
+    reserved = f"\n{marker}{total_lines} lines, {len(raw)} bytes omitted]"
+    byte_limit = MAX_OUTPUT_BYTES - len(reserved.encode("utf-8"))
+    if byte_limit < 0:
+        raise OSError("tool output archive path exceeds the preview budget")
+    parts = raw[:byte_limit].split(b"\n", MAX_OUTPUT_LINES - 1)
+    if len(parts) == MAX_OUTPUT_LINES:
+        parts[-1] = b""  # 最后一行留给提示。
+    prefix = b"\n".join(parts).decode("utf-8", errors="ignore").removesuffix("\r")
+    kept_lines = prefix.count("\n") + int(bool(prefix) and not prefix.endswith("\n"))
+    omitted_lines = total_lines - kept_lines
+    omitted_bytes = len(raw) - len(prefix.encode("utf-8"))
+    separator = "\n" if prefix and not prefix.endswith("\n") else ""
+    return f"{prefix}{separator}{marker}{omitted_lines} lines, {omitted_bytes} bytes omitted]"
+
+
+# 旧会话从完整历史导入时也使用同一规则，不改原消息。
 def truncate_tool_results(
     messages: list[dict[str, Any]],
-    limit: int = TOOL_RESULT_LIMIT,
-    keep: int = TOOL_RESULT_KEEP,
     *,
     outputs_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -121,26 +153,12 @@ def truncate_tool_results(
         blocks = []
         for block in content:
             text = block.get("content")
-            if (
-                block.get("type") == "tool_result" and isinstance(text, str)
-                and len(text) > limit
-                and read_archived_output(text, str(block.get("tool_use_id", ""))) is None
-            ):
-                location = "original session history"
-                if outputs_dir is not None:
-                    path = archive_tool_output(
-                        str(block.get("tool_use_id", "")), text, outputs_dir,
-                    )
-                    location = str(path)
-                head = (keep + 1) // 2
-                tail = keep // 2
-                marker = (
-                    f"\n{_OUTPUT_MARKER}{location}; "
-                    f"{len(text) - keep} chars omitted]\n"
+            if block.get("type") == "tool_result" and isinstance(text, str):
+                preview = preview_tool_output(
+                    text, str(block.get("tool_use_id", "")), outputs_dir, from_history=True,
                 )
-                block = {
-                    **block, "content": text[:head] + marker + (text[-tail:] if tail else ""),
-                }
+                if preview != text:
+                    block = {**block, "content": preview}
             blocks.append(block)
         result.append({**msg, "content": blocks})
     return result

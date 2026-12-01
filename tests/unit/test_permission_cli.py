@@ -3,8 +3,23 @@ from __future__ import annotations
 import asyncio
 
 from kama_claude.cli.commands import chat
+from kama_claude.cli.permissions import PermissionPrompts
 from kama_claude.core.config import KamaConfig
 from tests.unit.test_permission_tui import approval
+
+
+# 功能：CLI 联网审批明确告知授权当前 Run，而不是误标为单条命令或本机 Shell。
+# 设计：复用实际事件渲染器，核对与 TUI 相同的作用范围和有效选项。
+def test_network_prompt_is_run_scoped(capsys) -> None:
+    prompts = PermissionPrompts()
+    prompts.handle({
+        **approval(), "permission_kind": "network", "execution_context": "Docker Linux Bash",
+        "approval_scope": "当前 Run 整个容器", "reason": "下载依赖",
+    })
+    output = capsys.readouterr().out
+    assert "允许当前 Run 联网" in output and "拒绝联网" in output
+    assert "Docker Linux Bash" in output and "not sandboxed" not in output
+    assert "a=" not in output and "d=" not in output
 
 
 async def test_chat_approves_while_run_response_is_pending(monkeypatch, capsys) -> None:

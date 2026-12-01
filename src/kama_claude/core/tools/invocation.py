@@ -20,14 +20,21 @@ from kama_claude.core.bus.events import (
 from kama_claude.core.checkpoint.checkpoint import CheckpointError
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import ToolCallBlock
+from kama_claude.core.permissions.policy import PermissionDecision
 from kama_claude.core.run_budget import BudgetExceeded
 from kama_claude.core.tools.base import BaseTool, FileTool, ToolResult
 from kama_claude.core.tools.builtin.bash import BashTool
 from kama_claude.core.tools.errors import RateLimitedError, ToolError
+from kama_claude.core.tools.file_mutation import (
+    FILE_RECOVERY_CONFLICT,
+    FileMutationTool,
+    PreparedFileMutation,
+)
 from kama_claude.core.tools.registry import ToolRegistry
 from kama_claude.core.workspace import PathAccess, WorkspacePathError
 
 if TYPE_CHECKING:
+    from kama_claude.core.checkpoint.checkpoint import ToolCheckpoint
     from kama_claude.core.permissions.manager import PermissionManager
 
 type ToolCheckpointHook = Callable[[Literal["awaiting_approval", "executing"]], None]
@@ -89,6 +96,7 @@ async def invoke_tool(
     session_id: str = "",
     workspace: Path | None = None,
     checkpoint_hook: ToolCheckpointHook | None = None,
+    tool_checkpoint: ToolCheckpoint | None = None,
     notify_result: bool = True,
     allow_prompt: bool = True,
 ) -> ToolResult:
@@ -135,6 +143,7 @@ async def invoke_tool(
                 )
             )
     params = dict(tool_call.input)
+    previous = tool_checkpoint.file_intent if tool_checkpoint is not None else None
     # 路径预检查在审批和执行意图之前完成，拒绝不代表未知副作用
     try:
         path_access = (
@@ -142,19 +151,45 @@ async def invoke_tool(
         )
     except WorkspacePathError as exc:
         return await finish(ToolResult(
-            content=str(exc), is_error=True, error_type="permission_denied",
+            content=str(exc), is_error=True,
+            error_type=FILE_RECOVERY_CONFLICT if previous else "permission_denied",
         ))
-    denied = await _authorize(
-        tool, tool_call, params, path_access, bus, run_id,
-        permission_manager=permission_manager, session_id=session_id,
-        workspace=workspace, checkpoint_hook=checkpoint_hook,
-        allow_prompt=allow_prompt,
-    )
-    if denied is not None:
-        return await finish(denied)
+    if previous is not None:
+        # 复用原调用的批准，仅限现有策略仍允许、且解析目标与已存意图一致。
+        if (
+            not isinstance(tool, FileMutationTool) or path_access is None
+            or path_access.target != Path(previous.path)
+            or (permission_manager is not None and
+                permission_manager.evaluate(tool.name, params) == PermissionDecision.DENY)
+        ):
+            return await finish(ToolResult(
+                "The saved file operation no longer matches its approved path or current policy.",
+                is_error=True, error_type=FILE_RECOVERY_CONFLICT,
+            ))
+    else:
+        denied = await _authorize(
+            tool, tool_call, params, path_access, bus, run_id,
+            permission_manager=permission_manager, session_id=session_id,
+            workspace=workspace, checkpoint_hook=checkpoint_hook,
+            allow_prompt=allow_prompt,
+        )
+        if denied is not None:
+            return await finish(denied)
+    network_approved = False
+    if isinstance(tool, BashTool) and tool.needs_network_approval(params):
+        denied = await _authorize(
+            tool, tool_call, params, path_access, bus, run_id,
+            permission_manager=permission_manager, session_id=session_id,
+            workspace=workspace, checkpoint_hook=checkpoint_hook,
+            allow_prompt=allow_prompt, permission_kind="network",
+        )
+        if denied is not None:
+            return await finish(denied)
+        network_approved = True
     result, attempt = await _execute_with_retry(
         tool, tool_call, params, path_access, bus, run_id, timeout,
-        checkpoint_hook=checkpoint_hook, started_at=t0,
+        checkpoint_hook=checkpoint_hook, tool_checkpoint=tool_checkpoint, started_at=t0,
+        network_approved=network_approved,
     )
     return await finish(result, attempt)
 
@@ -166,7 +201,11 @@ async def _authorize(
     permission_manager: PermissionManager | None, session_id: str,
     workspace: Path | None, checkpoint_hook: ToolCheckpointHook | None,
     allow_prompt: bool,
+    permission_kind: Literal["tool", "network"] = "tool",
 ) -> ToolResult | None:
+    if permission_kind == "network" and permission_manager is None:
+        return ToolResult("Network approval unavailable; sandbox remains offline.",
+                          is_error=True, error_type="permission_denied")
     # 并行只读调用在路径或策略变化后停止，不在后台创建新的审批等待。
     if not allow_prompt and (
         path_access is None or path_access.outside_workspace
@@ -207,6 +246,7 @@ async def _authorize(
             workspace=tool.workspace if isinstance(tool, BashTool) else workspace,
             command_platform=tool.platform if isinstance(tool, BashTool) else None,
             execution_context=tool.execution_context if isinstance(tool, BashTool) else "",
+            permission_kind=permission_kind,
             **path_options,
         )
         if not allowed:
@@ -242,14 +282,19 @@ async def _authorize(
 async def _execute_attempt(
     tool: BaseTool, params: dict[str, object], path_access: PathAccess | None,
     timeout: float | None,
+    *, network_approved: bool = False, prepared_file: PreparedFileMutation | None = None,
+    recovering_file: bool = False,
 ) -> ToolResult:
     try:
         # 可信批准路径作为 Python 关键字传入，不读取模型提供的同名参数
-        operation = (
-            tool.invoke(params, approved_path=path_access.target)
-            if isinstance(tool, FileTool) and path_access is not None
-            else tool.invoke(params)
-        )
+        if isinstance(tool, FileMutationTool) and prepared_file is not None:
+            operation = tool.commit_mutation(params, prepared_file)
+        elif isinstance(tool, FileTool) and path_access is not None:
+            operation = tool.invoke(params, approved_path=path_access.target)
+        elif isinstance(tool, BashTool) and network_approved:
+            operation = tool.invoke(params, network_approved=True)
+        else:
+            operation = tool.invoke(params)
         result = await asyncio.wait_for(
             operation,
             timeout=timeout,
@@ -257,9 +302,15 @@ async def _execute_attempt(
     except (BudgetExceeded, CheckpointError):
         raise
     except WorkspacePathError as exc:
-        result = ToolResult(content=str(exc), is_error=True, error_type="permission_denied")
+        result = ToolResult(
+            content=str(exc), is_error=True,
+            error_type=FILE_RECOVERY_CONFLICT if recovering_file else "permission_denied",
+        )
     except ToolError as exc:
-        result = ToolResult(content=str(exc), is_error=True, error_type=exc.error_type)
+        result = ToolResult(
+            content=str(exc), is_error=True,
+            error_type=FILE_RECOVERY_CONFLICT if recovering_file else exc.error_type,
+        )
     except PermissionError as exc:
         result = ToolResult(
             content=str(exc), is_error=True,
@@ -301,7 +352,42 @@ async def _execute_with_retry(
     tool: BaseTool, tool_call: ToolCallBlock, params: dict[str, object],
     path_access: PathAccess | None, bus: EventBus, run_id: str, timeout: float | None, *,
     checkpoint_hook: ToolCheckpointHook | None, started_at: float,
+    tool_checkpoint: ToolCheckpoint | None,
+    network_approved: bool = False,
 ) -> tuple[ToolResult, int]:
+    if isinstance(tool, FileMutationTool):
+        assert path_access is not None
+        previous = tool_checkpoint.file_intent if tool_checkpoint is not None else None
+        prepared: PreparedFileMutation | ToolResult
+        try:
+            target = tool.paths.resolve(
+                path_access.requested_path, approved_path=path_access.target,
+            )
+            prepared = (
+                tool.prepare_mutation(params, target) if previous is None
+                else tool.recover_mutation(params, target, previous)
+            )
+        except WorkspacePathError as exc:
+            return ToolResult(
+                str(exc), is_error=True,
+                error_type=FILE_RECOVERY_CONFLICT if previous else "permission_denied",
+            ), 1
+        except ToolError as exc:
+            return ToolResult(str(exc), is_error=True, error_type=exc.error_type), 1
+        except OSError as exc:
+            return ToolResult(str(exc), is_error=True, error_type="runtime_error"), 1
+        if isinstance(prepared, ToolResult):
+            return prepared, 1
+        if tool_checkpoint is not None:
+            tool_checkpoint.file_intent = prepared.checkpoint()
+        # 哈希与 executing 一起提交；失败时不进入文件提交阶段。
+        if checkpoint_hook:
+            checkpoint_hook("executing")
+        result = await _execute_attempt(
+            tool, params, path_access, timeout, prepared_file=prepared,
+            recovering_file=previous is not None,
+        )
+        return result, 1
     for attempt in range(1, _MAX_RETRIES + 2):
         if isinstance(tool, FileTool) and path_access is not None:
             try:
@@ -313,7 +399,9 @@ async def _execute_with_retry(
         # 执行意图提交成功后，才允许进入可能产生副作用的工具函数
         if checkpoint_hook:
             checkpoint_hook("executing")
-        result = await _execute_attempt(tool, params, path_access, timeout)
+        result = await _execute_attempt(
+            tool, params, path_access, timeout, network_approved=network_approved,
+        )
 
         retry = (
             result.is_error

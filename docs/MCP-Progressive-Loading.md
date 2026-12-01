@@ -4,7 +4,7 @@
 
 以前 `search_tool` 找到前三个候选后，就为三个工具全部返回引用。即使只需其中一个，其余定义也可能被接口展开，增加模型输入。
 
-现在检索负责推荐，模型负责选择，加载负责返回选中工具的定义或引用。BM25、E5、RRF、SQLite 与哈希缓存不变；Manager → Runner → Loop 的执行主线不变。
+检索负责推荐，模型负责选择，加载负责返回选中工具的定义或引用。关键词由 BM25 排序，语义由 E5 编码，再由 RRF 融合两路排名。
 
 ```mermaid
 flowchart TD
@@ -78,6 +78,12 @@ flowchart TD
 
 非原生 Provider 不发送 `tool_reference`，加载后在下一次请求的工具数组加入完整定义。原生模式顶层目录、顺序与延迟标记始终不变。两种路径都保留正常权限审批。
 
+## 本地向量检索
+
+用 `uv sync --extra retrieval` 安装 E5 推理依赖与 `sqlite-vec`。语义检索先生成本次查询向量，再用当前 Run 允许的工具文本哈希限定搜索范围。SQLite 的 `vec0` 表以 float32 保存向量，在原生代码中做精确余弦 Top-K。Python 只接收候选键和分数，这样每次查询省掉逐条读取、反序列化和打分。精确检索仍会比较符合过滤条件的向量。
+
+向量表按模型指纹和维度隔离。首次查询时会复用有效的旧 JSON 缓存，只为缺失或无效条目重新生成向量。扩展、模型或存储不可用时，搜索响应显示 `keyword_only` 和降级原因。
+
 ## 保存、压缩与恢复
 
 - `run.tool_candidates`：候选名 → 首次出现的 Step。只表示可选择，不等于可执行。
@@ -103,5 +109,6 @@ flowchart TD
 3. [runner.py](../src/kama_claude/core/runner.py)：注册两个工具，保持冻结定义校验。
 4. [tools/batch.py](../src/kama_claude/core/tools/batch.py)：逐工具保存与防止同批提前调用。
 5. [llm/tool_loading.py](../src/kama_claude/core/llm/tool_loading.py)：估算时展开引用，压缩时保留真实加载记录。
+6. [discovery/vector_store.py](../src/kama_claude/core/discovery/vector_store.py) 负责 SQLite 向量查询与旧缓存迁移。
 
 这次减少的是不必要候选的定义展开，并不保证每个任务总 Token 或费用都下降：选择过程多一次模型往返，需要结合真实任务评估。功能测试不代表实际缓存命中率或语义检索效果。

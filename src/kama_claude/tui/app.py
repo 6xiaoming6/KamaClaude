@@ -778,9 +778,12 @@ class KamaTuiApp(App[None]):
                 prompt.focus()
             self._update_header("ready")
         elif t == "run.interrupted":
+            reason = str(event.get("reason", "interrupted"))
+            if reason == "context_window_exceeded":
+                reason = "模型拒绝了超出上下文窗口的请求，已保存执行进度"
             self._view.append(
                 Static(
-                    "任务已中断：" + str(event.get("reason", "interrupted")),
+                    "任务已中断：" + reason,
                     markup=False,
                     classes="run-err",
                 )
@@ -829,11 +832,14 @@ class KamaTuiApp(App[None]):
                 )
             if tool_name == "bash":
                 params = event.get("params") or {}
+                environment = event.get("execution_context") or "本机 shell（未隔离文件和网络访问）"
                 path_details = (
                     f"完整命令：\n{params.get('command', '')}\n"
                     f"工作目录：{event.get('workspace', '')}\n"
-                    "执行方式：本机 shell（未隔离文件和网络访问）"
+                    f"执行方式：{environment}"
                 )
+                if event.get("permission_kind") == "network":
+                    path_details = "申请当前 Run 容器联网（不仅限于这条命令）\n" + path_details
             if event.get("outside_workspace"):
                 params = event.get("params") or {}
                 operation = {
@@ -872,6 +878,7 @@ class KamaTuiApp(App[None]):
                 session_id=str(event.get("session_id", "")),
                 run_id=str(event.get("run_id", "")),
                 tool_name=tool_name,
+                permission_kind=str(event.get("permission_kind", "tool")),
             )
             self._mount_permission_select(select)
             log.debug(

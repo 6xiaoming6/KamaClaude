@@ -46,7 +46,7 @@ class FileProbe(BaseTool):
             while not (self.root / "release-b").exists():
                 await asyncio.sleep(0.02)
         if name == "a" and (self.root / "long-output").exists():
-            return ToolResult(content="HEAD" + "x" * 10_000 + "TAIL")
+            return ToolResult(content="HEAD\n" + "x\n" * 2_100 + "TAIL")
         return ToolResult(content=name + " complete")
 
 
@@ -132,10 +132,6 @@ async def main(root: Path, port: int) -> None:
             return registry
 
     config = KamaConfig()
-    if (root / "long-output").exists():
-        # 故障注入用小阈值触发归档，不依赖日常开发配置的默认限长。
-        config.compaction.tool_result_limit = 8_000
-        config.compaction.tool_result_keep = 4_000
     if (root / "s9-mode").exists():
         # 此用例用短历史验证压缩后重启，固定小窗口以控制触发条件。
         config.compaction.context_window_tokens = 65_536

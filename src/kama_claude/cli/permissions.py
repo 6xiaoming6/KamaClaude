@@ -30,7 +30,9 @@ class PermissionPrompts:
         print(f"[permission {event['request_id']}] {name}  {event.get('param_preview', '')}")
         if name == "bash":
             print(f"  command: {(event.get('params') or {}).get('command', '')}")
-            print(f"  cwd: {event.get('workspace', '')} (local shell, not sandboxed)")
+            print(f"  cwd: {event.get('workspace', '')}")
+            environment = event.get("execution_context") or "local shell, not sandboxed"
+            print(f"  environment: {environment}")
         if event.get("resolved_path"):
             print(f"  requested: {(event.get('params') or {}).get('path', '.')}")
             print(f"  target: {event['resolved_path']}")
@@ -42,6 +44,8 @@ class PermissionPrompts:
                              if name in {"write_file", "edit_file"} else "本会话允许相同操作"),
             "always_deny": "本会话拒绝相同操作",
         }
+        if event.get("permission_kind") == "network":
+            labels.update(allow_once="允许当前 Run 联网", deny_once="拒绝联网")
         allowed = event.get("allowed_decisions", [])
         print("  " + "  ".join(f"{key}={labels[value]}" for key, value in DECISIONS.items()
                                if value in allowed))

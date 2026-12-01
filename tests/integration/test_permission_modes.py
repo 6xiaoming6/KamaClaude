@@ -25,7 +25,7 @@ from kama_claude.tui.settings import PermissionModePicker
 
 
 # 两个真实连接观察同一会话；切换、广播与重连均不创建业务 Run。
-async def test_permission_mode_over_tcp(tmp_path: Path, free_port: int) -> None:
+async def test_permission_mode_over_websocket(tmp_path: Path, free_port: int) -> None:
     app, bus, broadcaster = CoreApp(), EventBus(), IpcEventBroadcaster()
     bus.subscribe(broadcaster.handle)
     permissions = PermissionManager()
@@ -109,7 +109,7 @@ async def test_modes_with_real_file_tools(tmp_path: Path) -> None:
     assert result.is_error and not (root / "other.txt").exists()
 
 
-# 使用真实连接 Worker 和 TCP，不再用空协程替代连接而遗漏 exclusive 的取消行为。
+# 使用真实连接 Worker 和 WebSocket，覆盖 exclusive 可能误取消连接的行为。
 async def test_tui_mode_picker_keeps_connection(tmp_path: Path, free_port: int) -> None:
     core, bus, broadcaster = CoreApp(), EventBus(), IpcEventBroadcaster()
     bus.subscribe(broadcaster.handle)

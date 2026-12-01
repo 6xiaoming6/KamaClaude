@@ -66,12 +66,14 @@ def _with_references(
 # 先保留完整用户轮次；单轮过长时，才退到最新请求 + 尾部完整模型交互组。
 def split_history(
     messages: list[dict[str, Any]], keep_turns: int, recent_budget: int,
-    counter: TokenCounter, *, mcp_names: set[str],
+    counter: TokenCounter, *, mcp_names: set[str], require_old: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     starts = [i for i, message in enumerate(messages) if is_user_request(message)]
     if not starts:
         return [], messages
     for start in starts[-keep_turns:]:
+        if require_old and not start:
+            continue
         recent = _with_references(messages, messages[start:], mcp_names)
         if counter.count(recent) <= recent_budget:
             return messages[:start], recent
@@ -83,6 +85,8 @@ def split_history(
             raise ValueError("recent_context_too_large")
         return messages[:latest], [messages[latest]]
     for start in groups:
+        if require_old and latest == 0 and start == 1:
+            continue
         recent = _with_references(messages, [messages[latest], *messages[start:]], mcp_names)
         if counter.count(recent) <= recent_budget:
             old = [*messages[:latest], *messages[latest + 1:start]]

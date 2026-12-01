@@ -8,6 +8,36 @@ from kama_claude.tui.widgets.permissions import PermissionBlock, PermissionSelec
 from tests.unit.test_workspace_tui import Client, idle_socket
 
 
+# 功能：联网审批明确展示 Run 级作用范围、真实 Docker 环境并仅提供批准和拒绝。
+# 设计：从 session.open 重现待审批信息，再走真实控件和 RPC，覆盖断线重连后的展示。
+async def test_network_permission_labels_and_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(KamaTuiApp, "_socket_loop", idle_socket)
+    event = {
+        **approval(), "permission_kind": "network",
+        "execution_context": "Docker Linux Bash; cwd=/workspace",
+        "reason": "申请当前 Run 容器联网：下载依赖", "approval_scope": "整个当前 Run 容器",
+    }
+    app = KamaTuiApp("127.0.0.1", 1)
+    client = Client(event)
+    async with app.run_test(size=(120, 65)) as pilot:
+        app._client = client
+        await app._open_session("sess-one")
+        await pilot.pause()
+        select = app.query_one(PermissionSelect)
+        text = str(app.query_one(PermissionBlock).render())
+        assert "Docker Linux Bash" in text and "不仅限于这条命令" in text
+        assert "未隔离" not in text and "下载依赖" in text
+        assert [(choice[0], choice[1]) for choice in select._choices] == [
+            ("allow_once", "允许当前 Run 联网"), ("deny_once", "拒绝联网"),
+        ]
+        select._pick("always_allow")
+        await pilot.pause()
+        assert not any(method == "permission.respond" for method, _ in client.calls)
+        select._pick("allow_once")
+        await pilot.pause()
+        assert client.calls[-1][1]["decision"] == "allow_once"
+
+
 def approval(request_id: str = "approval-1", run_id: str = "child-a") -> dict:
     return {
         "type": "permission.requested", "request_id": request_id,

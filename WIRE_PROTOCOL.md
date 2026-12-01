@@ -4,13 +4,13 @@
 
 ## Transport
 
-- TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)
-- Each message is one `\n`-terminated JSON line (NDJSON)
+- Native clients connect to `ws://127.0.0.1:7437/` (override via `KAMA_HOST` / `KAMA_PORT`). Handshakes with `Origin` are rejected.
+- Each WebSocket text message carries one UTF-8 JSON object. Binary messages close the connection with code `1003`.
 - Commands use JSON-RPC 2.0 (client → server); Events use `kind=event` envelope (server → client)
 
 ## Commands
 
-All commands are sent as JSON-RPC 2.0 requests. The `type` field inside `params` is used for routing.
+All commands are sent as JSON-RPC 2.0 requests and routed by `method`.
 
 ### PingCommand
 
@@ -1073,7 +1073,7 @@ session.interrupt requests a graceful stop: the current model/tool call finishes
 }
 ```
 
-History is paged: session.open returns the first page plus next_cursor and history_end. Fetch session.get_history with that cursor, the same history_end, and include_metadata=true until next_cursor is null. The fixed end excludes messages appended after the open snapshot; apply buffered events after event_seq. Pages target 1 MiB or 200 messages without splitting a message. IPC frames remain limited to 64 MiB; an oversized RPC response returns -32033, and an oversized incoming frame closes the connection and fails pending requests.
+History is paged: session.open returns the first page plus next_cursor and history_end. Fetch session.get_history with that cursor, the same history_end, and include_metadata=true until next_cursor is null. The fixed end excludes messages appended after the open snapshot; apply buffered events after event_seq. Pages target 1 MiB or 200 messages without splitting a message. IPC messages are limited to 64 MiB of UTF-8. Oversized outgoing RPC responses return -32033 with the request ID; oversized outgoing client requests fail locally with -32033. An oversized incoming WebSocket message closes the connection with code 1009 and fails pending requests.
 
 ### SessionResumeCommand
 
@@ -1307,12 +1307,12 @@ Permission mode is per session and in memory only: ask (existing approvals), app
 
 Requests are validated and admitted before a handler Task is created. Ordinary limits are 8 per connection and 64 globally; core.ping, core.shutdown, permission.respond, session.interrupt and session.set_permission_mode have separate limits of 2 per connection and 8 globally. Full capacity returns -32034 Server busy without creating waiting Tasks. Quotas include response sending. Shutdown rejects new ordinary work with -32035 Server shutting down while existing connections can still process control requests during Run cleanup.
 
-Responses, live events and replay share one FIFO ConnectionSender per connection. Live publication only enqueues; RPC and replay wait for their frame to be written. The queue allows 128 frames and 64 MiB + 1 byte including in-flight frames. Queue overflow, a 5-second drain timeout or write failure closes that connection and fails send waiters. Other connections and Core-owned Runs continue. Trace stage=queued is not delivery confirmation; stage=written follows drain. Changing subscriptions does not close the Sender. Pending requests, Sender drain and connection close each use 2-second shutdown waits.
+Responses, live events and replay share one FIFO ConnectionSender per connection. Live publication enqueues; RPC and replay wait for their send to finish. The queue allows 128 messages and 64 MiB of payload including in-flight messages. Queue overflow, a 5-second send timeout or write failure closes that connection and fails send waiters. Other connections and Core-owned Runs continue. Trace stage=queued records enqueueing; stage=written records completion of WebSocket send. Changing subscriptions does not close the Sender. Pending requests, Sender drain and connection close each use 2-second shutdown waits.
 
 
 ## Server Push
 
-Events pushed from daemon to subscribed clients over the same TCP connection.
+Events pushed from daemon to subscribed clients over the same WebSocket connection.
 
 Session-scoped pushes include session_id and event_seq inside event. SessionOpenResult.event_seq is the snapshot watermark; sequence numbers reset on Core restart and are not a durable event log.
 
@@ -1560,6 +1560,8 @@ Events sent over the IPC socket (daemon → client).
 | `params` | `object` | yes |
 | `param_preview` | `string` | yes |
 | `reason` | `string` | no |
+| `permission_kind` | `string` | no |
+| `execution_context` | `string` | no |
 | `approval_scope` | `string` | no |
 | `workspace` | `string | null` | no |
 | `resolved_path` | `string | null` | no |
@@ -1605,6 +1607,20 @@ Events sent over the IPC socket (daemon → client).
     "reason": {
       "default": "",
       "title": "Reason",
+      "type": "string"
+    },
+    "permission_kind": {
+      "default": "tool",
+      "enum": [
+        "tool",
+        "network"
+      ],
+      "title": "Permission Kind",
+      "type": "string"
+    },
+    "execution_context": {
+      "default": "",
+      "title": "Execution Context",
       "type": "string"
     },
     "approval_scope": {

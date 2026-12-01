@@ -77,7 +77,7 @@ async def test_skill_is_not_truncated_by_normal_output_limit(tmp_path: Path) -> 
     run = run_state(tmp_path)
     result = await LoadSkillTool(run).invoke({"name": "long"})
     assert result.preserve_in_context
-    projected = ToolOutputPreparer(CompactionConfig(tool_result_limit=100, tool_result_keep=50), tmp_path)
+    projected = ToolOutputPreparer(tmp_path)
     assert projected.prepare("call", result) == result.content
     assert not (tmp_path / "outputs").exists()
 

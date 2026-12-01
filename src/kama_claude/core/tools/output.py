@@ -7,23 +7,24 @@ from kama_claude.core.tools.base import ToolResult
 from kama_claude.core.tools.errors import ToolError
 from kama_claude.core.tools.files import MAX_OUTPUT_BYTES
 
-MAX_RESULT_CHARS = 8_000
 _NOTICE_RESERVE = 512
 
 
 def fits_result(value: dict[str, Any]) -> bool:
     text = json.dumps(value, ensure_ascii=False)
-    return (len(text) <= MAX_RESULT_CHARS - _NOTICE_RESERVE
-            and len(text.encode("utf-8")) <= MAX_OUTPUT_BYTES)
+    return len(text.encode("utf-8")) <= MAX_OUTPUT_BYTES - _NOTICE_RESERVE
 
 
-# 先移除完整记录，再序列化；独立限长的 JSON 不能被通用头尾预览切断。
+# 从末尾移除完整记录，保留有效 JSON 和省略的记录数。
 def json_result(value: dict[str, Any], records_key: str | None = None) -> ToolResult:
     if records_key is not None:
         records = value[records_key]
+        total = len(records)
         while records and not fits_result(value):
             records.pop()
-            value.update(truncated=True, reason="output_limit")
+            value.update(
+                truncated=True, reason="output_limit", omitted_records=total - len(records),
+            )
     if not fits_result(value):
         raise ToolError("result metadata exceeds output limit; narrow the request",
                         "resource_limit")
@@ -40,7 +41,7 @@ def append_tool_warning(result: ToolResult, warning: str) -> None:
         if isinstance(value, dict):
             value["notice"] = warning[:400]
             text = json.dumps(value, ensure_ascii=False)
-            if len(text) <= MAX_RESULT_CHARS and len(text.encode("utf-8")) <= MAX_OUTPUT_BYTES:
+            if len(text.encode("utf-8")) <= MAX_OUTPUT_BYTES:
                 result.content = text
-                return
+            return
     result.content += "\n" + warning
